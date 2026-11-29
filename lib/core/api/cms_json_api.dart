@@ -732,7 +732,7 @@ class CmsJsonApi {
       final id = _extractXmlTag(vContent, 'id');
       final name = _extractXmlTag(vContent, 'name');
       final pic = _extractXmlTag(vContent, 'pic');
-      final des = _extractXmlTag(vContent, 'des');
+      final des = cleanHtmlText(_extractXmlTag(vContent, 'des'));
       final type = _extractXmlTag(vContent, 'type');
       final note = _extractXmlTag(vContent, 'note').isNotEmpty ? _extractXmlTag(vContent, 'note') : _extractXmlTag(vContent, 'state');
 

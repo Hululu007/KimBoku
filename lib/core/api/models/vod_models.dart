@@ -1,5 +1,79 @@
 import '../episode_natural_order.dart';
 
+final RegExp _zeroWidthChars = RegExp(r'[\u200B-\u200D\uFEFF]');
+final RegExp _htmlBlockBreakTags = RegExp(
+  r'<\s*(?:br\b\s*/?|/\s*(?:p|div|li|tr|h[1-6]))\s*>',
+  caseSensitive: false,
+);
+final RegExp _htmlAnyTag = RegExp(r'<[^>]+>');
+final RegExp _htmlEntityPattern =
+    RegExp(r'&(?:#(\d+)|#[xX]([0-9a-fA-F]+)|([a-zA-Z]+));');
+final RegExp _lineWhitespace = RegExp(r'[\u00A0\u3000\s]+');
+
+const Map<String, String> _namedHtmlEntities = {
+  'nbsp': ' ',
+  'ensp': ' ',
+  'emsp': ' ',
+  'thinsp': ' ',
+  'amp': '&',
+  'lt': '<',
+  'gt': '>',
+  'quot': '"',
+  'apos': "'",
+  'ldquo': '“',
+  'rdquo': '”',
+  'lsquo': '‘',
+  'rsquo': '’',
+  'mdash': '—',
+  'ndash': '–',
+  'hellip': '…',
+  'middot': '·',
+  'bull': '•',
+  'copy': '©',
+  'reg': '®',
+};
+
+String _decodeHtmlEntitiesOnce(String input) =>
+    input.replaceAllMapped(_htmlEntityPattern, (match) {
+      final dec = match.group(1);
+      final hex = match.group(2);
+      if (dec != null || hex != null) {
+        final code = dec != null
+            ? int.tryParse(dec)
+            : int.tryParse(hex!, radix: 16);
+        if (code == null) return '';
+        if (code == 160) return ' ';
+        // 过滤无效控制字符与代理项，仅保留合法可读字符与常见空白
+        if (code < 0 ||
+            code > 0x10FFFF ||
+            (code < 0x20 && code != 0x09 && code != 0x0A && code != 0x0D) ||
+            (code >= 0x7F && code <= 0x9F) ||
+            (code >= 0xD800 && code <= 0xDFFF)) {
+          return '';
+        }
+        return String.fromCharCode(code);
+      }
+      final name = match.group(3)!;
+      return _namedHtmlEntities[name.toLowerCase()] ?? match.group(0)!;
+    });
+
+/// 清洗影片详情简介等富文本：去除零宽字符、按块级标签换行、剥离 HTML 标签、
+/// 执行两轮实体解码（覆盖 `&amp;nbsp;` 等双重转义），并折叠每行空白。
+String cleanHtmlText(dynamic raw) {
+  if (raw == null) return '';
+  var text = raw.toString().replaceAll(_zeroWidthChars, '');
+  if (text.isEmpty) return '';
+  text = text.replaceAll(_htmlBlockBreakTags, '\n');
+  text = text.replaceAll(_htmlAnyTag, '');
+  text = _decodeHtmlEntitiesOnce(_decodeHtmlEntitiesOnce(text));
+  final lines = text
+      .split('\n')
+      .map((line) => line.replaceAll(_lineWhitespace, ' ').trim())
+      .where((line) => line.isNotEmpty)
+      .toList(growable: false);
+  return lines.join('\n');
+}
+
 /// 影视点播摘要项（用于列表卡片展示与跨站聚合搜索）
 class VodItem {
   final String id;
@@ -98,6 +172,10 @@ class VodItem {
 
     final rawAction = json['action']?.toString().trim();
 
+    final cleanedContent = cleanHtmlText(
+      json['vod_content'] ?? json['content'] ?? json['des'],
+    );
+
     return VodItem(
       id: json['vod_id']?.toString() ?? json['id']?.toString() ?? '',
       name: json['vod_name']?.toString() ?? json['name']?.toString() ?? '',
@@ -107,7 +185,7 @@ class VodItem {
       area: json['vod_area']?.toString() ?? json['area']?.toString(),
       actor: json['vod_actor']?.toString() ?? json['actor']?.toString(),
       director: json['vod_director']?.toString() ?? json['director']?.toString(),
-      content: json['vod_content']?.toString() ?? json['content']?.toString() ?? json['des']?.toString(),
+      content: cleanedContent.isNotEmpty ? cleanedContent : null,
       typeName: json['type_name']?.toString() ?? json['type']?.toString(),
       score: (rawScore != null && rawScore.isNotEmpty && rawScore != '0' && rawScore != '0.0') ? rawScore : null,
       doubanId: validDoubanId(json['vod_douban_id']) ?? validDoubanId(json['douban_id']),
@@ -264,7 +342,7 @@ class VodDetail {
     final id = extractTag(vContent, 'id');
     final name = extractTag(vContent, 'name');
     final pic = extractTag(vContent, 'pic');
-    final des = extractTag(vContent, 'des');
+    final des = cleanHtmlText(extractTag(vContent, 'des'));
     final type = extractTag(vContent, 'type');
     final note = extractTag(vContent, 'note').isNotEmpty ? extractTag(vContent, 'note') : extractTag(vContent, 'state');
     final year = extractTag(vContent, 'year');

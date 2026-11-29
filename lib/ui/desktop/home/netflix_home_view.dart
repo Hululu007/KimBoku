@@ -314,10 +314,8 @@ class _HeroBillboardState extends State<_HeroBillboard> {
   }
 
   /// 条目自带的简介（站源 `vod_content`，去掉 HTML 标签与多余空白）。
-  static String _ownSynopsis(VodItem item) => (item.content ?? '')
-      .replaceAll(RegExp(r'<[^>]*>'), ' ')
-      .replaceAll(RegExp(r'[\s\u3000]+'), ' ')
-      .trim();
+  static String _ownSynopsis(VodItem item) =>
+      cleanHtmlText(item.content).replaceAll('\n', ' ').trim();
 
   /// 豆瓣合集条目不带简介：缺简介的条目按需问 [_HeroBillboard.synopsisFor]，
   /// 回来后淡入；问过的不再问（结果可能是 null = 确认没有）。
