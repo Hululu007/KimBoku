@@ -485,6 +485,11 @@ final vodConfigProvider =
   return VodConfigNotifier(repo);
 });
 
+/// 配置读取与兜底恢复状态流（空配置页据此实时显示恢复中 / 失败原因）。
+final sourceRecoveryErrorProvider = StreamProvider<String?>((ref) {
+  return ref.watch(configRepositoryProvider).sourceRecoveryErrorStream;
+});
+
 /// 同步响应式 Site 状态 Notifier
 class CurrentSiteNotifier extends StateNotifier<Site?> {
   final ConfigRepository _repo;
@@ -3548,6 +3553,15 @@ class _AboutUpdateSectionHostState
 /// 安排清空（写标记、冻结本次会话落盘）→ 拉起新进程 → 走正常关闭链；
 /// 新进程启动时、创建任何存储之前真正删除（见 [AppDataReset]）。
 Future<void> _resetAllSettingsAndRestart(WidgetRef ref) async {
+  // 初始化数据之前自动创建备份（镜像到默认目录，确保重置清理后仍保留且不被自动清理）
+  try {
+    final defaultPath = DataDirectoryManager.defaultDirectoryPath();
+    await ref.read(dataBackupServiceProvider).createPreResetBackup(
+      mirrorDirectories: [defaultPath],
+    );
+  } catch (error) {
+    debugPrint('[xiugou-tv] pre-reset backup skipped: $error');
+  }
   await AppDataReset.schedule();
   try {
     await Process.start(Platform.resolvedExecutable, const [],
@@ -6773,117 +6787,20 @@ class _DesktopMainViewState extends ConsumerState<DesktopMainView> {
         _filterBarExpandedOverride ?? searchPrefs.filterBarExpanded;
 
     if (config.sites.isEmpty && config.lives.isEmpty) {
-      return Center(
-        child: Container(
-          constraints: const BoxConstraints(maxWidth: 460),
-          padding: const EdgeInsets.symmetric(horizontal: 36, vertical: 32),
-          decoration: BoxDecoration(
-            color: context.palette.panel,
-            borderRadius: BorderRadius.circular(AppRadii.lg),
-            border: Border.all(color: context.glassBorder, width: 1.0),
-            boxShadow: AppShadows.subtleDepth(),
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: 84,
-                height: 84,
-                decoration: BoxDecoration(
-                  color: context.palette.accentWash,
-                  borderRadius: BorderRadius.circular(AppRadii.pill),
-                  border: Border.all(
-                    color: context.palette.accentInk.withValues(alpha: 0.35),
-                    width: 1.2,
-                  ),
-                  boxShadow: [
-                    BoxShadow(
-                      color: context.palette.accentInk.withValues(alpha: 0.15),
-                      blurRadius: 16,
-                      offset: const Offset(0, 4),
-                    ),
-                  ],
-                ),
-                child: Icon(Icons.tv_rounded,
-                    size: 42, color: context.palette.accentInk),
-              ),
-              const SizedBox(height: 18),
-              Text(
-                appDisplayName,
-                style: TextStyle(
-                  fontSize: AppType.h1,
-                  fontWeight: FontWeight.bold,
-                  color: context.palette.textTitle,
-                  letterSpacing: 0.8,
-                ),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                '尚未加载影视配置，请添加 TVBox 影视配置订阅源',
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: AppType.body,
-                  color: context.palette.textSub,
-                  height: 1.4,
-                ),
-              ),
-              const SizedBox(height: 24),
-              ElevatedButton.icon(
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: context.palette.accent,
-                  // 品牌底上必须显式前景 onPrimary：M3 默认前景是 primary=品牌色，会同色不可见
-                  foregroundColor: Theme.of(context).colorScheme.onPrimary,
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 26, vertical: 13),
-                  shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(AppRadii.pill)),
-                  elevation: 2,
-                  shadowColor: context.palette.accentInk.withValues(alpha: 0.3),
-                ),
-                icon: const Icon(Icons.settings_rounded, size: 18),
-                label: const Text('立即配置影视源',
-                    style: TextStyle(
-                        fontSize: AppType.title, fontWeight: FontWeight.bold)),
-                onPressed: () {
-                  showConfigDialog(context, ref);
-                },
-              ),
-              const SizedBox(height: 12),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  OutlinedButton.icon(
-                    style: OutlinedButton.styleFrom(
-                      side: BorderSide(color: context.glassBorder, width: 1.0),
-                      shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(AppRadii.pill)),
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 16, vertical: 10),
-                    ),
-                    onPressed: _enterLive,
-                    icon: const Icon(Icons.live_tv_rounded, size: 16),
-                    label: const Text('打开电视直播',
-                        style: TextStyle(fontSize: AppType.caption)),
-                  ),
-                  const SizedBox(width: 10),
-                  OutlinedButton.icon(
-                    style: OutlinedButton.styleFrom(
-                      side: BorderSide(color: context.glassBorder, width: 1.0),
-                      shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(AppRadii.pill)),
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 16, vertical: 10),
-                    ),
-                    onPressed: _showPushDialog,
-                    icon: const Icon(Icons.send_rounded, size: 16),
-                    label: const Text('打开直链推送',
-                        style: TextStyle(fontSize: AppType.caption)),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
+      final recoveryError = ref.watch(sourceRecoveryErrorProvider).valueOrNull ??
+          ref.read(configRepositoryProvider).sourceRecoveryError;
+      final dirStatus = DataDirectoryManager.status;
+      final dirPath = DataDirectoryManager.currentPath;
+      final dirModeLabel = _describeDataDirectoryMode(dirStatus, dirPath);
+      return EmptyConfigOnboardingCard(
+        recoveryError: recoveryError,
+        dataDirectoryModeLabel: dirModeLabel,
+        dataDirectoryPath: dirPath,
+        directoryWarning: dirStatus?.unavailableReason,
+        onConfigure: () => showConfigDialog(context, ref),
+        onEnterLive: _enterLive,
+        onShowPush: _showPushDialog,
+        onOpenSettings: () => openSettingsPage(ref),
       );
     }
 
@@ -7415,3 +7332,236 @@ class _SearchProgressPill extends StatelessWidget {
 
 /// 点击设置 / 登录类条目后载荷给出的反馈。
 enum _SiteFeedback { dialog, toast, none }
+
+String _describeDataDirectoryMode(
+    DataDirectoryStatus? status, String activePath) {
+  if (status?.usesCustom == true) return '自定义目录';
+  if (status?.usesLegacyDefault == true) return '旧版目录';
+  try {
+    final portable = DataDirectoryManager.portableDirectoryPath();
+    final activeLower = activePath.replaceAll('/', '\\').toLowerCase();
+    final portableLower = portable.replaceAll('/', '\\').toLowerCase();
+    if (activeLower == portableLower) return '便携模式';
+  } catch (_) {}
+  return '默认目录';
+}
+
+/// 首页无可用配置时的空状态引导与诊断卡片。
+///
+/// 展示当前实际读取的数据目录路径，并在配置读取/自动恢复失败时给出明确错误与快捷入口，
+/// 避免用户遇到“突然变成空白却无任何原因说明”的黑盒体验。
+@visibleForTesting
+class EmptyConfigOnboardingCard extends StatelessWidget {
+  final String? recoveryError;
+  final String dataDirectoryModeLabel;
+  final String dataDirectoryPath;
+  final String? directoryWarning;
+  final VoidCallback onConfigure;
+  final VoidCallback onEnterLive;
+  final VoidCallback onShowPush;
+  final VoidCallback? onOpenSettings;
+
+  const EmptyConfigOnboardingCard({
+    super.key,
+    this.recoveryError,
+    required this.dataDirectoryModeLabel,
+    required this.dataDirectoryPath,
+    this.directoryWarning,
+    required this.onConfigure,
+    required this.onEnterLive,
+    required this.onShowPush,
+    this.onOpenSettings,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final hasError = recoveryError != null && recoveryError!.trim().isNotEmpty;
+    return Center(
+      child: Container(
+        constraints: const BoxConstraints(maxWidth: 500),
+        padding: const EdgeInsets.symmetric(horizontal: 34, vertical: 30),
+        decoration: BoxDecoration(
+          color: context.palette.panel,
+          borderRadius: BorderRadius.circular(AppRadii.lg),
+          border: Border.all(color: context.glassBorder, width: 1.0),
+          boxShadow: AppShadows.subtleDepth(),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 84,
+              height: 84,
+              decoration: BoxDecoration(
+                color: context.palette.accentWash,
+                borderRadius: BorderRadius.circular(AppRadii.pill),
+                border: Border.all(
+                  color: context.palette.accentInk.withValues(alpha: 0.35),
+                  width: 1.2,
+                ),
+                boxShadow: [
+                  BoxShadow(
+                    color: context.palette.accentInk.withValues(alpha: 0.15),
+                    blurRadius: 16,
+                    offset: const Offset(0, 4),
+                  ),
+                ],
+              ),
+              child: Icon(Icons.tv_rounded,
+                  size: 42, color: context.palette.accentInk),
+            ),
+            const SizedBox(height: 18),
+            Text(
+              appDisplayName,
+              style: TextStyle(
+                fontSize: AppType.h1,
+                fontWeight: FontWeight.bold,
+                color: context.palette.textTitle,
+                letterSpacing: 0.8,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              '尚未加载影视配置，请添加 TVBox 影视配置订阅源',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: AppType.body,
+                color: context.palette.textSub,
+                height: 1.4,
+              ),
+            ),
+            if (hasError) ...[
+              const SizedBox(height: 14),
+              Container(
+                key: const ValueKey('empty-config-recovery-error'),
+                width: double.infinity,
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                decoration: BoxDecoration(
+                  color: context.palette.warning.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(AppRadii.sm),
+                  border: Border.all(
+                    color: context.palette.warning.withValues(alpha: 0.45),
+                  ),
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Icon(Icons.warning_amber_rounded,
+                        size: 16, color: context.palette.warning),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: SelectableText(
+                        recoveryError!,
+                        style: TextStyle(
+                          fontSize: AppType.caption,
+                          color: context.palette.warning,
+                          height: 1.4,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+            const SizedBox(height: 22),
+            ElevatedButton.icon(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: context.palette.accent,
+                // 品牌底上必须显式前景 onPrimary：M3 默认前景是 primary=品牌色，会同色不可见
+                foregroundColor: Theme.of(context).colorScheme.onPrimary,
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 26, vertical: 13),
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(AppRadii.pill)),
+                elevation: 2,
+                shadowColor: context.palette.accentInk.withValues(alpha: 0.3),
+              ),
+              icon: const Icon(Icons.settings_rounded, size: 18),
+              label: const Text('立即配置影视源',
+                  style: TextStyle(
+                      fontSize: AppType.title, fontWeight: FontWeight.bold)),
+              onPressed: onConfigure,
+            ),
+            const SizedBox(height: 12),
+            Wrap(
+              alignment: WrapAlignment.center,
+              spacing: 10,
+              runSpacing: 8,
+              children: [
+                OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    side: BorderSide(color: context.glassBorder, width: 1.0),
+                    shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(AppRadii.pill)),
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 16, vertical: 10),
+                  ),
+                  onPressed: onEnterLive,
+                  icon: const Icon(Icons.live_tv_rounded, size: 16),
+                  label: const Text('打开电视直播',
+                      style: TextStyle(fontSize: AppType.caption)),
+                ),
+                OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    side: BorderSide(color: context.glassBorder, width: 1.0),
+                    shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(AppRadii.pill)),
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 16, vertical: 10),
+                  ),
+                  onPressed: onShowPush,
+                  icon: const Icon(Icons.send_rounded, size: 16),
+                  label: const Text('打开直链推送',
+                      style: TextStyle(fontSize: AppType.caption)),
+                ),
+                if (onOpenSettings != null)
+                  OutlinedButton.icon(
+                    key: const ValueKey('empty-config-restore-backup'),
+                    style: OutlinedButton.styleFrom(
+                      side: BorderSide(color: context.glassBorder, width: 1.0),
+                      shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(AppRadii.pill)),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 16, vertical: 10),
+                    ),
+                    onPressed: onOpenSettings,
+                    icon: const Icon(Icons.restore_rounded, size: 16),
+                    label: const Text('备份恢复与设置',
+                        style: TextStyle(fontSize: AppType.caption)),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 18),
+            Divider(height: 1, color: context.palette.divider),
+            const SizedBox(height: 10),
+            SelectableText(
+              '当前数据目录（$dataDirectoryModeLabel）：$dataDirectoryPath',
+              key: const ValueKey('empty-config-data-dir'),
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: AppType.caption,
+                color: context.palette.textSub.withValues(alpha: 0.78),
+                height: 1.35,
+              ),
+            ),
+            if (directoryWarning != null &&
+                directoryWarning!.trim().isNotEmpty) ...[
+              const SizedBox(height: 4),
+              SelectableText(
+                '目录提示：$directoryWarning',
+                key: const ValueKey('empty-config-dir-warning'),
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: AppType.caption,
+                  color: context.palette.warning,
+                  height: 1.35,
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}

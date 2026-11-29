@@ -8,6 +8,9 @@ library;
 /// 重启操作标记不属于资料文件，不能随迁移复制或随备份导出。
 const String appDataResetMarkerFileName = 'reset_pending.json';
 
+/// 内置自动备份子目录名（位于数据目录下；初始化重置与清理均保留此目录）。
+const String appDataBackupsDirectoryName = 'backups';
+
 /// 数据文件类别；备份排除窗口状态、外观偏好和本机凭据。
 enum AppDataCategory {
   configSnapshot,

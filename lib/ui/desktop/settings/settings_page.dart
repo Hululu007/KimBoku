@@ -37,7 +37,7 @@ import '../../../core/category/category_filter_service.dart';
 import '../dialogs/category_filter_dialog.dart';
 import '../../../core/storage/data_directory_manager.dart';
 import '../../../core/storage/data_restore_guard.dart';
-import '../../../core/storage/models/data_backup.dart';
+import 'backup_manager_dialog.dart';
 import '../../../core/boss_key/boss_key_service.dart';
 import '../../../core/player/player_engine.dart';
 import '../../../core/player/player_settings_application.dart';
@@ -4400,11 +4400,21 @@ class _DataBackupCardState extends State<DataBackupCard> {
   bool _restored = false;
   String? _status;
   bool _statusIsError = false;
+  BackupDirectorySummary? _backupSummary;
 
   @override
   void initState() {
     super.initState();
     _restored = dataRestorePendingRestart;
+    unawaited(_refreshBackupSummary());
+  }
+
+  Future<void> _refreshBackupSummary() async {
+    try {
+      final summary = await widget.service.inspectBackupSummary();
+      if (!mounted) return;
+      setState(() => _backupSummary = summary);
+    } catch (_) {}
   }
 
   void _setStatus(String message, {bool error = false}) {
@@ -4415,161 +4425,21 @@ class _DataBackupCardState extends State<DataBackupCard> {
     });
   }
 
-  String _suggestedName() {
-    final now = DateTime.now();
-    String two(int value) => value.toString().padLeft(2, '0');
-    return 'kimboku-backup-${now.year}${two(now.month)}${two(now.day)}-'
-        '${two(now.hour)}${two(now.minute)}${two(now.second)}.json';
-  }
-
-  Future<String?> _pickSave(String suggestedName) async {
-    final pick = widget.pickSavePath;
-    if (pick != null) return pick(suggestedName);
-    final location = await getSaveLocation(
-      suggestedName: suggestedName,
-      acceptedTypeGroups: [
-        const XTypeGroup(label: '$appDisplayName 数据备份', extensions: ['json']),
-      ],
-    );
-    return location?.path;
-  }
-
-  Future<String?> _pickOpen() async {
-    final pick = widget.pickOpenPath;
-    if (pick != null) return pick();
-    final file = await openFile(
-      acceptedTypeGroups: [
-        const XTypeGroup(label: '$appDisplayName 数据备份', extensions: ['json']),
-      ],
-    );
-    return file?.path;
-  }
-
-  Future<void> _export() async {
+  Future<void> _openBackupManager() async {
     if (_busy || _restored) return;
-    final path = await _pickSave(_suggestedName());
-    if (path == null || path.trim().isEmpty || !mounted) return;
-
-    setState(() => _busy = true);
-    try {
-      await widget.service.exportBackup(path);
-      _setStatus('备份已保存：$path');
-      if (mounted) {
-        showAppMessage('数据备份已保存', type: AppMessageType.success);
-      }
-    } on DataBackupException catch (error) {
-      _setStatus(error.message, error: true);
-    } catch (error) {
-      _setStatus(_errorText(error), error: true);
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
-  Future<void> _restore() async {
-    if (_busy || _restored) return;
-    if (widget.isPlaybackActive?.call() ?? false) {
-      _setStatus('请先停止播放，再恢复数据备份', error: true);
-      return;
-    }
-    final path = await _pickOpen();
-    if (path == null || path.trim().isEmpty || !mounted) return;
-
-    setState(() => _busy = true);
-    DataBackup backup;
-    try {
-      backup = await widget.service.readBackupFile(path);
-    } on DataBackupException catch (error) {
-      _setStatus(error.message, error: true);
-      if (mounted) setState(() => _busy = false);
-      return;
-    } catch (error) {
-      _setStatus(_errorText(error), error: true);
-      if (mounted) setState(() => _busy = false);
-      return;
-    }
-
-    if (!mounted) return;
-    final confirmed = await showAppDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: context.palette.card,
-        title: Text('恢复数据备份？',
-            style: TextStyle(
-                color: context.palette.textTitle, fontSize: AppType.heading)),
-        content: Text(
-          '备份创建时间：${_formatTime(backup.createdAt.millisecondsSinceEpoch)}\n'
-          '应用版本：${backup.appVersion ?? '未记录'}\n'
-          '文件：${backup.files.length} 个 · ${_formatBytes(backup.totalBytes)}'
-          '${backup.consistent ? '' : '\n注意：该备份生成时有文件正在写入，可能不是同一时刻。'}\n\n'
-          '将覆盖当前的历史、收藏、设置、配置源与直播源；恢复前会自动备份当前数据。\n'
-          '仅覆盖备份中包含的文件；备份未包含的文件保持现状。\n'
-          '备份中可能包含订阅地址、请求头或令牌，请妥善保管。\n'
-          '恢复完成后需要关闭并重新打开应用。',
-          style: TextStyle(
-              color: context.palette.textBody,
-              fontSize: AppType.label,
-              height: 1.5),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: Text('取消', style: TextStyle(color: context.palette.textSub)),
-          ),
-          ElevatedButton(
-            style: _primaryStyle(context),
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('恢复并覆盖'),
-          ),
-        ],
-      ),
+    await showBackupManagerDialog(
+      context,
+      service: widget.service,
+      isPlaybackActive: widget.isPlaybackActive,
+      pickSavePath: widget.pickSavePath,
+      pickOpenPath: widget.pickOpenPath,
+      onRestored: () {
+        if (!mounted) return;
+        setState(() => _restored = true);
+        _setStatus('恢复完成，请重启应用');
+      },
+      onChanged: () => unawaited(_refreshBackupSummary()),
     );
-    if (confirmed != true) {
-      if (mounted) setState(() => _busy = false);
-      return;
-    }
-
-    try {
-      final result = await widget.service.restoreBackup(path, expected: backup);
-      if (!mounted) return;
-      dataRestorePendingRestart = true;
-      _restored = true;
-      _setStatus('恢复完成：${result.restoredFiles.length} 个文件；请重启应用');
-      await showAppDialog<void>(
-        context: context,
-        barrierDismissible: false,
-        builder: (ctx) => AlertDialog(
-          backgroundColor: context.palette.card,
-          title: Text('恢复完成',
-              style: TextStyle(
-                  color: context.palette.textTitle, fontSize: AppType.heading)),
-          content: Text(
-            '已恢复 ${result.restoredFiles.length} 个文件。\n'
-            '恢复前备份：${result.preRestorePath}\n'
-            '${result.preRestoreSkipped.isEmpty ? '' : '注意：恢复前有 ${result.preRestoreSkipped.length} 个文件未能备份（过大或不可读），其原内容不可还原。\n'}'
-            '\n'
-            '请关闭并重新打开应用后生效；在此之前请勿播放或修改设置。',
-            style: TextStyle(
-                color: context.palette.textBody,
-                fontSize: AppType.label,
-                height: 1.5),
-          ),
-          actions: [
-            ElevatedButton(
-              style: _primaryStyle(context),
-              onPressed: () => Navigator.of(ctx).pop(),
-              child: const Text('知道了'),
-            ),
-          ],
-        ),
-      );
-    } on DataBackupException catch (error) {
-      _setStatus(error.message, error: true);
-    } catch (error) {
-      _setStatus(_errorText(error), error: true);
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
   }
 
   Future<void> _reset() async {
@@ -4592,7 +4462,7 @@ class _DataBackupCardState extends State<DataBackupCard> {
           '• 全部播放历史、收藏与片头片尾记录\n'
           '• 界面偏好设置、分类过滤关键字与本地壁纸\n'
           '• 各站源中的网盘登录状态（需重新扫码）\n\n'
-          '⚠️ 此操作不可撤销！如果需要保留当前数据，建议在初始化前先「导出备份…」。\n'
+          '初始化前会自动在 backups 目录生成一份不可自动清理的 `pre-reset` 备份；'
           '确认后应用将自动重启并完成初始化。是否继续？',
           style: TextStyle(
               color: context.palette.textBody,
@@ -4644,30 +4514,40 @@ class _DataBackupCardState extends State<DataBackupCard> {
           const SizedBox(height: 4),
           Text(
             '备份历史、收藏、设置、配置源与直播源等 ${DataBackupService.maxFiles} 个数据文件；'
-            '不含窗口状态、JRE / JAR、缓存或日志。备份可能包含订阅地址与令牌，请妥善保管。',
+            '不含窗口状态、JRE / JAR、缓存或日志。每次启动会自动备份（最多保留 ${DataBackupService.maxStartupBackups} 份），'
+            '初始化前也会自动留档且与手动备份一样不会被自动清理。',
             style: TextStyle(
                 fontSize: AppType.body,
                 color: context.palette.textSub,
                 height: 1.4),
           ),
+          if (_backupSummary case final summary?) ...[
+            const SizedBox(height: 6),
+            SelectableText(
+              '自动备份目录：${summary.directoryPath}'
+              '（启动备份 ${summary.startupCount}/${DataBackupService.maxStartupBackups}'
+              ' · 手动备份 ${summary.manualCount}'
+              ' · 初始化前备份 ${summary.preResetCount}）',
+              key: const ValueKey('data-backup-summary'),
+              style: TextStyle(
+                fontSize: AppType.caption,
+                color: context.palette.textSub.withValues(alpha: 0.85),
+                height: 1.35,
+              ),
+            ),
+          ],
           const SizedBox(height: 12),
           Wrap(
             spacing: 12,
             runSpacing: 12,
             children: [
               OutlinedButton(
-                key: const ValueKey('data-backup-export'),
+                key: const ValueKey('data-backup-manage'),
                 style: _outlinedStyle(context),
-                onPressed:
-                    _busy || _restored ? null : () => unawaited(_export()),
-                child: const Text('导出备份…'),
-              ),
-              OutlinedButton(
-                key: const ValueKey('data-backup-restore'),
-                style: _outlinedStyle(context),
-                onPressed:
-                    _busy || _restored ? null : () => unawaited(_restore()),
-                child: const Text('从备份恢复…'),
+                onPressed: _busy || _restored
+                    ? null
+                    : () => unawaited(_openBackupManager()),
+                child: const Text('备份/还原'),
               ),
               if (widget.onResetAll != null)
                 OutlinedButton(
@@ -5253,7 +5133,8 @@ class _AboutPanelState extends State<AboutPanel> {
                 color: context.palette.textTitle, fontSize: AppType.heading)),
         content: Text(
           '将清空 $appDisplayName 的全部数据并恢复到刚安装的状态：所有设置、播放历史、收藏、配置源、直播源、'
-          '片头片尾记录、壁纸、本地备份与缓存，以及各站源里的网盘登录状态（需重新扫码）都会被删除，且无法恢复。\n应用随后自动重启。是否继续？',
+          '片头片尾记录、壁纸与缓存，以及各站源里的网盘登录状态（需重新扫码）都会被清除。\n'
+          '重置前会自动在 backups 目录生成一份不可自动清理的 `pre-reset` 备份。应用随后自动重启，是否继续？',
           style: TextStyle(
               color: context.palette.textBody,
               fontSize: AppType.label,

@@ -45,6 +45,43 @@ class DataRestoreResult {
   });
 }
 
+/// 内置备份目录中文件类别。
+enum ManagedBackupKind { startup, manual, preReset, preRestore }
+
+/// 内置备份目录中的单条备份文件信息。
+class ManagedBackupItem {
+  final String name;
+  final String path;
+  final ManagedBackupKind kind;
+  final int bytes;
+  final DateTime modified;
+
+  const ManagedBackupItem({
+    required this.name,
+    required this.path,
+    required this.kind,
+    required this.bytes,
+    required this.modified,
+  });
+}
+
+/// 内置备份目录盘点摘要（供设置页展示状态）。
+class BackupDirectorySummary {
+  final String directoryPath;
+  final int startupCount;
+  final int manualCount;
+  final int preResetCount;
+  final int preRestoreCount;
+
+  const BackupDirectorySummary({
+    required this.directoryPath,
+    this.startupCount = 0,
+    this.manualCount = 0,
+    this.preResetCount = 0,
+    this.preRestoreCount = 0,
+  });
+}
+
 /// 单文件写入器（测试可注入以模拟部分写入失败）。
 typedef BackupFileWriter = Future<void> Function(String path, String content);
 
@@ -59,6 +96,12 @@ class DataBackupService {
   /// 备份条目上限 = 白名单长度：注册表扩容后不会出现「能导出、不能恢复」的备份。
   static int get maxFiles => backupAppDataFiles.length;
   static const int maxPreRestoreBackups = 10;
+  static const int maxStartupBackups = 3;
+  static const String backupsDirectoryName = appDataBackupsDirectoryName;
+  static const String startupBackupPrefix = 'auto-startup-';
+  static const String manualBackupPrefix = 'kimboku-manual-';
+  static const String preResetBackupPrefix = 'pre-reset-';
+  static const String preRestoreBackupPrefix = 'pre-restore-';
   static const Duration flushTimeoutDefault = Duration(seconds: 5);
 
   final Future<Directory> Function() _directory;
@@ -293,6 +336,233 @@ class DataBackupService {
     }
   }
 
+  /// 返回内置备份目录路径（`<dataDir>/backups`）。
+  Future<String> backupsDirectoryPath() async {
+    final directory = await _directory();
+    return p.join(directory.path, backupsDirectoryName);
+  }
+
+  /// 列出内置备份目录中的全部备份文件（按最新时间倒序）。
+  Future<List<ManagedBackupItem>> listManagedBackups() async {
+    final dirPath = await backupsDirectoryPath();
+    final backups = Directory(dirPath);
+    if (!await backups.exists()) return const [];
+
+    final items = <ManagedBackupItem>[];
+    try {
+      await for (final entity in backups.list(followLinks: false)) {
+        if (entity is! File) continue;
+        final name = p.basename(entity.path);
+        if (!name.endsWith('.json')) continue;
+        try {
+          final stat = await entity.stat();
+          if (stat.type != FileSystemEntityType.file) continue;
+          items.add(ManagedBackupItem(
+            name: name,
+            path: entity.path,
+            kind: _classifyBackupKind(name),
+            bytes: stat.size,
+            modified: stat.modified,
+          ));
+        } catch (_) {
+          // 单个文件 stat 失败不影响其余条目展示
+        }
+      }
+    } catch (_) {
+      return const [];
+    }
+    items.sort((a, b) {
+      final timeCmp = b.modified.compareTo(a.modified);
+      if (timeCmp != 0) return timeCmp;
+      return _compareBackupFiles(File(b.path), File(a.path));
+    });
+    return items;
+  }
+
+  static ManagedBackupKind _classifyBackupKind(String name) {
+    if (name.startsWith(startupBackupPrefix)) return ManagedBackupKind.startup;
+    if (name.startsWith(preResetBackupPrefix)) return ManagedBackupKind.preReset;
+    if (name.startsWith(preRestoreBackupPrefix)) {
+      return ManagedBackupKind.preRestore;
+    }
+    return ManagedBackupKind.manual;
+  }
+
+  /// 在内置备份目录创建一份手动备份（`kimboku-manual-<stamp>.json`），永不自动清理。
+  Future<String> createManualBackup({String? appVersion}) async {
+    final directory = await _directory();
+    final backup = await buildBackup(appVersion: appVersion);
+    final backups = Directory(p.join(directory.path, backupsDirectoryName));
+    if (!await backups.exists()) {
+      await backups.create(recursive: true);
+    }
+    final path = await _uniqueBackupPath(backups, manualBackupPrefix);
+    await _write(path, backup.encode());
+    return path;
+  }
+
+  /// 删除内置备份目录中的单个 `.json` 备份文件（只允许删直属子文件）。
+  Future<void> deleteManagedBackup(String path) async {
+    final backupsDir =
+        p.normalize(p.absolute(await backupsDirectoryPath()));
+    final target = p.normalize(p.absolute(path));
+    if (!p.equals(p.dirname(target), backupsDir) ||
+        !target.toLowerCase().endsWith('.json')) {
+      throw const DataBackupException('只能删除备份目录内的 .json 备份文件');
+    }
+    final type = await FileSystemEntity.type(target, followLinks: false);
+    if (type == FileSystemEntityType.notFound) {
+      throw const DataBackupException('备份文件不存在');
+    }
+    if (type != FileSystemEntityType.file) {
+      throw const DataBackupException('目标不是普通备份文件，拒绝删除');
+    }
+    await File(target).delete();
+  }
+
+  /// 盘点内置备份目录中各类备份的数量。
+  Future<BackupDirectorySummary> inspectBackupSummary() async {
+    final dirPath = await backupsDirectoryPath();
+    final items = await listManagedBackups();
+    var startupCount = 0;
+    var manualCount = 0;
+    var preResetCount = 0;
+    var preRestoreCount = 0;
+    for (final item in items) {
+      switch (item.kind) {
+        case ManagedBackupKind.startup:
+          startupCount++;
+        case ManagedBackupKind.manual:
+          manualCount++;
+        case ManagedBackupKind.preReset:
+          preResetCount++;
+        case ManagedBackupKind.preRestore:
+          preRestoreCount++;
+      }
+    }
+    return BackupDirectorySummary(
+      directoryPath: dirPath,
+      startupCount: startupCount,
+      manualCount: manualCount,
+      preResetCount: preResetCount,
+      preRestoreCount: preRestoreCount,
+    );
+  }
+
+  /// 每次启动自动备份：仅当数据目录存在可备份文件时写出 `auto-startup-<stamp>.json`，
+  /// 最多保留 [maxStartupBackups]（3）份；不清理手动导出、初始化前备份与恢复前备份。
+  ///
+  /// 保护规则：若当前无配置快照/缓存/源历史，而已有启动备份中含有配置，则跳过写入，
+  /// 避免在配置丢失后连续重启时把保留的可用启动备份顶掉。
+  Future<String?> createStartupBackup({String? appVersion}) async {
+    final directory = await _directory();
+    if (!await directory.exists()) return null;
+
+    final backup = await buildBackup(appVersion: appVersion, allowInvalid: true);
+    if (backup.files.isEmpty) return null;
+
+    final backups = Directory(p.join(directory.path, backupsDirectoryName));
+    if (!_hasConfigEntry(backup) && await _anyStartupBackupHasConfig(backups)) {
+      return null;
+    }
+
+    if (!await backups.exists()) {
+      await backups.create(recursive: true);
+    }
+    final path = await _uniqueBackupPath(backups, startupBackupPrefix);
+    await _write(path, backup.encode());
+    await _prunePrefixBackups(
+      backups,
+      prefix: startupBackupPrefix,
+      keepCount: maxStartupBackups,
+    );
+    return path;
+  }
+
+  /// 初始化数据之前自动创建不可自动清理的备份 `pre-reset-<stamp>.json`。
+  ///
+  /// 若配置了 [mirrorDirectories]（例如从自定义目录重置时同步抄送到默认目录），
+  /// 会在对应目录的 `backups/` 也保留一份，保证重置后回到默认目录仍能直接找回。
+  Future<String?> createPreResetBackup({
+    String? appVersion,
+    List<String> mirrorDirectories = const [],
+  }) async {
+    final directory = await _directory();
+    if (!await directory.exists()) return null;
+
+    final backup = await buildBackup(appVersion: appVersion, allowInvalid: true);
+    if (backup.files.isEmpty) return null;
+
+    final encoded = backup.encode();
+    final backups = Directory(p.join(directory.path, backupsDirectoryName));
+    if (!await backups.exists()) {
+      await backups.create(recursive: true);
+    }
+    final path = await _uniqueBackupPath(backups, preResetBackupPrefix);
+    await _write(path, encoded);
+
+    final fileName = p.basename(path);
+    final primaryNormalized = p.normalize(p.absolute(directory.path));
+    for (final rawMirror in mirrorDirectories) {
+      final trimmed = rawMirror.trim();
+      if (trimmed.isEmpty) continue;
+      final normalized = p.normalize(p.absolute(trimmed));
+      if (p.equals(normalized, primaryNormalized)) continue;
+      try {
+        final mirrorBackups = Directory(p.join(normalized, backupsDirectoryName));
+        if (!await mirrorBackups.exists()) {
+          await mirrorBackups.create(recursive: true);
+        }
+        await _write(p.join(mirrorBackups.path, fileName), encoded);
+      } catch (_) {
+        // 镜像副本写入失败不阻断主重置备份
+      }
+    }
+    return path;
+  }
+
+  static bool _hasConfigEntry(DataBackup backup) =>
+      backup.files.containsKey('current_config.json') ||
+      backup.files.containsKey('cached_vod_config.json') ||
+      backup.files.containsKey('config_sources.json');
+
+  Future<bool> _anyStartupBackupHasConfig(Directory backups) async {
+    try {
+      if (!await backups.exists()) return false;
+      await for (final entity in backups.list(followLinks: false)) {
+        if (entity is! File) continue;
+        final name = p.basename(entity.path);
+        if (!name.startsWith(startupBackupPrefix) || !name.endsWith('.json')) {
+          continue;
+        }
+        try {
+          final parsed = DataBackup.fromJson(
+            Map<String, dynamic>.from(
+              jsonDecode(await entity.readAsString()) as Map,
+            ),
+          );
+          if (_hasConfigEntry(parsed)) return true;
+        } catch (_) {
+          // 单份历史启动备份损坏时继续检查其余份
+        }
+      }
+    } catch (_) {
+      return false;
+    }
+    return false;
+  }
+
+  Future<String> _uniqueBackupPath(Directory backups, String prefix) async {
+    final stamp = _timestamp(_clock());
+    var candidate = p.join(backups.path, '$prefix$stamp.json');
+    var suffix = 1;
+    while (await File(candidate).exists()) {
+      candidate = p.join(backups.path, '$prefix$stamp-$suffix.json');
+      suffix++;
+    }
+    return candidate;
+  }
+
   Future<_PreRestoreBackup> _createPreRestoreBackup() async {
     final directory = await _directory();
     // 先记录「恢复前已存在」的文件：前置备份是尽力而为的，过大/不可读的文件
@@ -310,12 +580,11 @@ class DataBackupService {
       }
     }
     final backup = await buildBackup(allowInvalid: true);
-    final backups = Directory(p.join(directory.path, 'backups'));
+    final backups = Directory(p.join(directory.path, backupsDirectoryName));
     if (!await backups.exists()) {
       await backups.create(recursive: true);
     }
-    final stamp = _timestamp(_clock());
-    final path = p.join(backups.path, 'pre-restore-$stamp.json');
+    final path = await _uniqueBackupPath(backups, preRestoreBackupPrefix);
     await _write(path, backup.encode());
     return _PreRestoreBackup(
         backup: backup, path: path, existedNames: existed);
@@ -349,30 +618,63 @@ class DataBackupService {
   }
 
   Future<void> _prunePreRestoreBackups() async {
+    final directory = await _directory();
+    final backups = Directory(p.join(directory.path, backupsDirectoryName));
+    await _prunePrefixBackups(
+      backups,
+      prefix: preRestoreBackupPrefix,
+      keepCount: maxPreRestoreBackups,
+    );
+  }
+
+  /// 只按精确前缀清理自动备份，确保手动备份与 `pre-reset-*` 永不被自动清理。
+  Future<void> _prunePrefixBackups(
+    Directory backups, {
+    required String prefix,
+    required int keepCount,
+  }) async {
     try {
-      final directory = await _directory();
-      final backups = Directory(p.join(directory.path, 'backups'));
       if (!await backups.exists()) return;
       final files = <File>[];
       await for (final entity in backups.list(followLinks: false)) {
         if (entity is! File) continue;
         final name = p.basename(entity.path);
-        if (name.startsWith('pre-restore-') && name.endsWith('.json')) {
+        if (name.startsWith(prefix) && name.endsWith('.json')) {
           files.add(entity);
         }
       }
-      files.sort((a, b) => a.path.compareTo(b.path));
-      final removeCount = files.length - maxPreRestoreBackups;
+      files.sort(_compareBackupFiles);
+      final removeCount = files.length - keepCount;
       for (var i = 0; i < removeCount; i++) {
         try {
           await files[i].delete();
         } catch (_) {
-          // 清理旧备份失败不影响本次恢复结果。
+          // 清理旧备份失败不影响本次流程。
         }
       }
     } catch (_) {
       // 备份目录不可读时忽略清理。
     }
+  }
+
+  static final RegExp _backupNamePattern =
+      RegExp(r'^[a-z-]+-(\d{8}-\d{6}-\d{3})(?:-(\d+))?\.json$');
+
+  static int _compareBackupFiles(File a, File b) {
+    final aKey = _backupSortKey(p.basename(a.path));
+    final bKey = _backupSortKey(p.basename(b.path));
+    final primary = aKey.$1.compareTo(bKey.$1);
+    if (primary != 0) return primary;
+    return aKey.$2.compareTo(bKey.$2);
+  }
+
+  static (String, int) _backupSortKey(String fileName) {
+    final match = _backupNamePattern.firstMatch(fileName);
+    if (match == null) return (fileName, 0);
+    return (
+      match.group(1)!,
+      int.tryParse(match.group(2) ?? '0') ?? 0,
+    );
   }
 
   Future<String> _targetPath(Directory directory, String name) async {

@@ -15,6 +15,7 @@ import 'core/player/mpv_player_engine.dart';
 import 'core/settings/models/appearance_preferences.dart';
 import 'core/settings/settings_repository.dart';
 import 'core/storage/app_data_reset.dart';
+import 'core/storage/data_backup_service.dart';
 import 'core/storage/data_directory_manager.dart';
 import 'ui/desktop/window/desktop_window_manager.dart';
 import 'ui/theme/app_icon_assets.dart';
@@ -39,8 +40,10 @@ Future<void> main() async {
     }
 
     // 关于页「重置所有设置」：上次会话安排的全部清空，在创建任何存储之前执行
+    var didResetAtStartup = false;
     try {
-      if (await AppDataReset.applyPendingAtStartup()) {
+      didResetAtStartup = await AppDataReset.applyPendingAtStartup();
+      if (didResetAtStartup) {
         debugPrint('[xiugou-tv] 已按上次的「重置所有设置」清空数据目录');
       }
     } catch (error) {
@@ -64,6 +67,25 @@ Future<void> main() async {
     );
     // 应用生命周期内常驻：成功加载的 URL / 本地文件记入配置源历史
     settingsRepository.bindConfigRepository(configRepository);
+
+    // 每次启动自动备份（最多保留 3 份，异步不阻塞窗口显示；刚执行完重置的本次启动跳过）
+    if (!didResetAtStartup) {
+      unawaited(() async {
+        try {
+          await DataBackupService(
+            appVersion: () => appVersionLabel ?? '未知版本',
+            flushPendingWrites: () async {
+              await Future.wait([
+                configRepository.flushPendingWrites(),
+                settingsRepository.flushPendingWrites(),
+              ]);
+            },
+          ).createStartupBackup();
+        } catch (error) {
+          debugPrint('[xiugou-tv] startup auto backup skipped: $error');
+        }
+      }());
+    }
 
     // SET-05：播放历史保留上限从设置同步一次（trim: false——启动不静默裁剪，见方案 §2.2）
     await configRepository.setHistoryLimit(

@@ -167,10 +167,9 @@ abstract final class AppDataReset {
       return;
     }
     await for (final entity in dir.list(followLinks: false)) {
-      if (p.equals(
-        p.basename(entity.path),
-        DataDirectoryManager.companionDirectoryName,
-      )) {
+      final base = p.basename(entity.path);
+      if (p.equals(base, DataDirectoryManager.companionDirectoryName) ||
+          p.equals(base, appDataBackupsDirectoryName)) {
         continue;
       }
       try {

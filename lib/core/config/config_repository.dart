@@ -10,6 +10,7 @@ import '../net/ascii_url.dart';
 import '../net/http_client_factory.dart';
 import '../net/relative_url.dart';
 import '../net/site_icon_url.dart';
+import '../settings/models/config_source_entry.dart';
 import 'config_credentials.dart';
 import 'config_decoder.dart';
 import 'config_network_error.dart';
@@ -158,6 +159,7 @@ class ConfigRepository {
   bool _disposed = false;
   Future<void> _snapshotSaveChain = Future<void>.value();
   Future<void> _windowSaveChain = Future<void>.value();
+  Future<void> _pendingBackgroundRecovery = Future<void>.value();
   List<HistoryRecord> _historyRecords = [];
   int _historyLimit = defaultHistoryLimit;
   List<VodItem> _favorites = [];
@@ -177,6 +179,24 @@ class ConfigRepository {
       StreamController<List<Live>>.broadcast();
   final StreamController<ConfigLoadEvent> _configLoadedController =
       StreamController<ConfigLoadEvent>.broadcast();
+  final StreamController<String?> _sourceRecoveryErrorController =
+      StreamController<String?>.broadcast();
+
+  /// 启动时多级兜底恢复的异步 Future（供测试显式 await）。
+  Future<void> get pendingRecovery => _pendingBackgroundRecovery;
+
+  /// 配置读取/恢复状态提示变更流。
+  Stream<String?> get sourceRecoveryErrorStream async* {
+    yield _sourceRecoveryError;
+    yield* _sourceRecoveryErrorController.stream;
+  }
+
+  void _setSourceRecoveryError(String? error) {
+    _sourceRecoveryError = error;
+    if (!_disposed && !_sourceRecoveryErrorController.isClosed) {
+      _sourceRecoveryErrorController.add(error);
+    }
+  }
 
   /// 每次通过 URL / 本地文件成功加载配置后发布（粘贴内容不发布）
   Stream<ConfigLoadEvent> get configLoadedStream =>
@@ -448,30 +468,72 @@ class ConfigRepository {
     yield* _liveFavoritesController.stream;
   }
 
-  /// 初始化：从 Windows 本地持久化中恢复窗口配置与缓存的影视配置
+  /// 初始化：从 Windows 本地持久化中恢复窗口配置与缓存的影视配置。
+  ///
+  /// 主快照读取失败时依次尝试多级兜底：
+  /// 1. `current_config.bak.json`（滚动备份快照）；
+  /// 2. `cached_vod_config.json`（原始配置缓存）；
+  /// 3. `lastConfigUrl` 与 `config_sources.json` 历史配置源。
   Future<void> initialize() async {
     _credentials.replaceAll(await _storage.readConfigCredentials());
     await reloadHomeSitePreferences();
     _currentWindowConfig = await _storage.readWindowConfig();
     _windowConfigController.add(_currentWindowConfig);
+
+    var loaded = false;
+    var primaryFailed = false;
     try {
       final snapshot = await _storage.readCurrentConfig();
       if (snapshot != null) {
         _applySnapshot(snapshot, await _parseSnapshot(snapshot));
-      } else {
-        final savedUrl = _currentWindowConfig.lastConfigUrl;
-        if (savedUrl != null && savedUrl.trim().isNotEmpty) {
-          _currentSourceKind = ConfigSourceKind.url;
-          _currentSourceLocation = savedUrl;
-        }
-        final cachedVod = await _storage.readCachedVodConfig();
-        if (cachedVod != null) _applyVodConfig(cachedVod);
+        loaded = true;
       }
     } catch (_) {
-      _sourceRecoveryError = '当前配置快照读取失败，原文件已保留。请重新导入配置；不会自动恢复旧订阅。';
-      _currentWindowConfig = _currentWindowConfig
-          .copyWith(clearLastConfigUrl: true, depotPath: const []);
-      _windowConfigController.add(_currentWindowConfig);
+      primaryFailed = true;
+    }
+
+    if (!loaded) {
+      try {
+        final backup = await _storage.readCurrentConfigBackup();
+        if (backup != null) {
+          final parsedBackup = await _parseSnapshot(backup);
+          _applySnapshot(backup, parsedBackup);
+          loaded = true;
+          try {
+            await _storage.saveCurrentConfig(backup);
+            await _persistWindowConfig();
+          } catch (_) {
+            // 修复落盘失败不阻断本次使用已恢复的内存配置
+          }
+        }
+      } catch (_) {
+        primaryFailed = true;
+      }
+    }
+
+    final sourceEntries = await _storage.readConfigSourceEntries();
+    if (!loaded) {
+      try {
+        final cachedVod = await _storage.readCachedVodConfig();
+        if (cachedVod != null &&
+            (cachedVod.sites.isNotEmpty || cachedVod.lives.isNotEmpty)) {
+          final savedUrl = _currentWindowConfig.lastConfigUrl;
+          if (savedUrl != null && savedUrl.trim().isNotEmpty) {
+            _currentSourceKind = ConfigSourceKind.url;
+            _currentSourceLocation = savedUrl;
+          } else {
+            final latest = _mostRecentSource(sourceEntries);
+            if (latest != null) {
+              _currentSourceKind = latest.kind;
+              _currentSourceLocation = latest.location;
+            }
+          }
+          _applyVodConfig(cachedVod);
+          loaded = true;
+        }
+      } catch (_) {
+        // 缓存也损坏时继续向历史配置源兜底
+      }
     }
 
     _historyRecords = List<HistoryRecord>.from(await _storage.readHistory());
@@ -483,12 +545,113 @@ class ConfigRepository {
     _liveFavorites = await _storage.readLiveFavorites();
     _liveFavoritesController.add(_liveFavorites);
 
-    // 如果此前保存了配置 URL，尝试后台异步更新最新配置
     final lastUrl = _currentWindowConfig.lastConfigUrl;
-    if (lastUrl != null && lastUrl.isNotEmpty) {
-      unawaited(
-          loadFromUrl(lastUrl).catchError((_) => const VodConfig(sites: [])));
+    if (loaded) {
+      _setSourceRecoveryError(null);
+      final refreshUrl = lastUrl != null && lastUrl.trim().isNotEmpty
+          ? lastUrl
+          : (_currentSourceKind == ConfigSourceKind.url
+              ? _currentSourceLocation
+              : null);
+      if (refreshUrl != null && refreshUrl.trim().isNotEmpty) {
+        unawaited(loadFromUrl(refreshUrl)
+            .catchError((_) => const VodConfig(sites: [])));
+      }
+      return;
     }
+
+    final candidates = _buildFallbackCandidates(lastUrl, sourceEntries);
+    if (primaryFailed) {
+      _setSourceRecoveryError(candidates.isNotEmpty
+          ? '主配置快照读取失败（原文件已保留），正在尝试从历史订阅源自动恢复…'
+          : '主配置快照与备用缓存读取失败，原文件已保留。请重新导入配置或从备份恢复。');
+    } else if (candidates.isNotEmpty) {
+      _setSourceRecoveryError('未找到本地配置快照，正在尝试从已保存的历史订阅源恢复…');
+    }
+
+    if (candidates.isNotEmpty) {
+      _pendingBackgroundRecovery = _recoverFromFallbackSources(
+        candidates,
+        hadCorruptPrimary: primaryFailed,
+      );
+      unawaited(_pendingBackgroundRecovery);
+    }
+  }
+
+  static ConfigSourceEntry? _mostRecentSource(List<ConfigSourceEntry> entries) {
+    if (entries.isEmpty) return null;
+    final sorted = List<ConfigSourceEntry>.from(entries)
+      ..sort((a, b) => b.lastUsedAt.compareTo(a.lastUsedAt));
+    return sorted.first;
+  }
+
+  static List<ConfigSourceEntry> _buildFallbackCandidates(
+    String? lastUrl,
+    List<ConfigSourceEntry> entries,
+  ) {
+    final result = <ConfigSourceEntry>[];
+    final seen = <String>{};
+    void addCandidate(ConfigSourceKind kind, String location, int lastUsedAt) {
+      final trimmed = location.trim();
+      if (trimmed.isEmpty) return;
+      final key = '${kind.name}:$trimmed';
+      if (seen.add(key)) {
+        result.add(ConfigSourceEntry(
+          kind: kind,
+          location: trimmed,
+          lastUsedAt: lastUsedAt,
+        ));
+      }
+    }
+
+    if (lastUrl != null && lastUrl.trim().isNotEmpty) {
+      addCandidate(ConfigSourceKind.url, lastUrl, 0);
+    }
+    final sorted = List<ConfigSourceEntry>.from(entries)
+      ..sort((a, b) => b.lastUsedAt.compareTo(a.lastUsedAt));
+    for (final entry in sorted) {
+      addCandidate(entry.kind, entry.location, entry.lastUsedAt);
+    }
+    return result;
+  }
+
+  Future<void> _recoverFromFallbackSources(
+    List<ConfigSourceEntry> candidates, {
+    required bool hadCorruptPrimary,
+  }) async {
+    var expectedGen = _loadGeneration;
+    for (final candidate in candidates) {
+      if (_disposed ||
+          _loadGeneration != expectedGen ||
+          _currentVodConfig.sites.isNotEmpty ||
+          _currentVodConfig.lives.isNotEmpty) {
+        return;
+      }
+      expectedGen = _loadGeneration + 1;
+      try {
+        final VodConfig config;
+        if (candidate.kind == ConfigSourceKind.file) {
+          config = await loadFromFile(candidate.location);
+        } else {
+          config = await loadFromUrl(candidate.location);
+        }
+        if (config.sites.isNotEmpty || config.lives.isNotEmpty) {
+          _setSourceRecoveryError(null);
+          return;
+        }
+      } catch (_) {
+        // 单个历史源失败时继续尝试下一个备用源
+      }
+    }
+    if (_disposed ||
+        _loadGeneration != expectedGen ||
+        _currentVodConfig.sites.isNotEmpty ||
+        _currentVodConfig.lives.isNotEmpty) {
+      return;
+    }
+    _setSourceRecoveryError(hadCorruptPrimary
+        ? '配置快照及历史订阅源均恢复失败（原文件已保留），请检查网络后重试或从备份恢复。'
+        : '无法连接到已保存的历史订阅源，请检查网络后重试、重新配置或从备份恢复。');
   }
 
   /// 广播历史列表快照。
@@ -1156,8 +1319,22 @@ class ConfigRepository {
         throw const ConfigLoadSuperseded();
       }
       await _storage.saveCurrentConfig(snapshot);
+      final raw = snapshot.rawContent;
+      if (raw.trim().isNotEmpty &&
+          utf8.encode(raw).length <= 5 * 1024 * 1024) {
+        try {
+          await _storage.saveCachedVodConfig(raw);
+        } catch (_) {
+          // cached_vod_config.json 为兜底缓存，写入失败不阻断本次加载
+        }
+      }
       if (_disposed) throw const ConfigLoadSuperseded();
       _applySnapshot(snapshot, parsed);
+      try {
+        await _persistWindowConfig();
+      } catch (_) {
+        // 窗口状态（含 lastConfigUrl）落盘失败不阻断已生效的配置
+      }
       if (snapshot.sourceKind != null) {
         _emitLoaded(snapshot.sourceKind!, snapshot.sourceLocation!, parsed);
       }
@@ -1192,12 +1369,21 @@ class ConfigRepository {
 
   void _applySnapshot(ConfigSnapshot snapshot, VodConfig config) {
     _currentSnapshot = snapshot;
-    _sourceRecoveryError = null;
+    _setSourceRecoveryError(null);
     _currentSourceKind = snapshot.sourceKind;
     _currentSourceLocation = snapshot.sourceLocation;
     _currentWindowConfig = _withCurrentSource(_currentWindowConfig);
     _windowConfigController.add(_currentWindowConfig);
     _applyVodConfig(config);
+  }
+
+  Future<void> _persistWindowConfig() {
+    final snapshot = _currentWindowConfig;
+    final next =
+        _windowSaveChain.then((_) => _storage.saveWindowConfig(snapshot));
+    _windowSaveChain =
+        next.then<void>((_) {}, onError: (Object error, StackTrace stack) {});
+    return next;
   }
 
   /// 检测内容是否为「多仓（Depot）」清单，返回条目列表；不是则返回 null。
@@ -1658,6 +1844,8 @@ class ConfigRepository {
     await _siteController.close();
     await _historyController.close();
     await _favoritesController.close();
+    await _liveFavoritesController.close();
     await _configLoadedController.close();
+    await _sourceRecoveryErrorController.close();
   }
 }

@@ -2,6 +2,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:path/path.dart' as p;
 import '../api/models/vod_models.dart';
+import '../settings/models/config_source_catalog.dart';
+import '../settings/models/config_source_entry.dart';
 import '../storage/data_directory_manager.dart';
 import '../storage/data_restore_guard.dart';
 import 'config_credentials.dart';
@@ -14,7 +16,10 @@ import 'models/vod_config.dart';
 /// Windows 平台本地持久化文件存储驱动
 class WindowsConfigStorage {
   static const String _windowConfigFileName = 'desktop_window.json';
+  static const String _currentConfigFileName = 'current_config.json';
+  static const String _currentConfigBackupFileName = 'current_config.bak.json';
   static const String _vodConfigCacheFileName = 'cached_vod_config.json';
+  static const String _configSourcesFileName = 'config_sources.json';
   static const String _historyFileName = 'history.json';
   static const String _favoritesFileName = 'favorites.json';
 
@@ -110,27 +115,90 @@ class WindowsConfigStorage {
   }
 
   /// 仅文件不存在时回退旧格式；读取失败不能将旧订阅误判为当前来源。
-  Future<ConfigSnapshot?> readCurrentConfig() async {
+  Future<ConfigSnapshot?> readCurrentConfig() async =>
+      _readSnapshotFile(_currentConfigFileName);
+
+  /// 读取滚动备份配置快照（current_config.bak.json）；文件不存在时返回 null。
+  Future<ConfigSnapshot?> readCurrentConfigBackup() async =>
+      _readSnapshotFile(_currentConfigBackupFileName);
+
+  Future<ConfigSnapshot?> _readSnapshotFile(String fileName) async {
     final dir = await getStorageDirectory();
-    final file = File(p.join(dir.path, 'current_config.json'));
+    final file = File(p.join(dir.path, fileName));
     if (!await file.exists()) return null;
     return ConfigSnapshot.fromJson(
         jsonDecode(await file.readAsString()) as Map<String, dynamic>);
   }
 
-  /// 删除当前配置快照与旧版缓存（卸载配置时用；文件不存在视为成功）
+  /// 删除当前配置快照、滚动备份与旧版缓存（卸载配置时用；文件不存在视为成功）
   Future<void> deleteCurrentConfig() async {
     final dir = await getStorageDirectory();
-    for (final name in ['current_config.json', _vodConfigCacheFileName]) {
+    for (final name in [
+      _currentConfigFileName,
+      _currentConfigBackupFileName,
+      _vodConfigCacheFileName,
+    ]) {
       final file = File(p.join(dir.path, name));
       if (await file.exists()) await file.delete();
     }
   }
 
+  /// 保存当前配置快照并维护上一份有效快照 `current_config.bak.json`。
   Future<void> saveCurrentConfig(ConfigSnapshot snapshot) async {
     final dir = await getStorageDirectory();
-    await _atomicWrite(
-        p.join(dir.path, 'current_config.json'), jsonEncode(snapshot.toJson()));
+    final mainPath = p.join(dir.path, _currentConfigFileName);
+    final backupPath = p.join(dir.path, _currentConfigBackupFileName);
+    final encoded = jsonEncode(snapshot.toJson());
+
+    // 先把磁盘上现有的有效主配置轮转到 .bak，避免写入中断或后续损坏失去上一份可用配置
+    try {
+      final existingFile = File(mainPath);
+      if (await existingFile.exists()) {
+        final previousRaw = await existingFile.readAsString();
+        if (previousRaw.trim().isNotEmpty && previousRaw != encoded) {
+          final decoded = jsonDecode(previousRaw);
+          if (decoded is Map<String, dynamic>) {
+            ConfigSnapshot.fromJson(decoded);
+            await _atomicWrite(backupPath, previousRaw);
+          }
+        }
+      }
+    } catch (_) {
+      // 旧文件已损坏时绝不能覆盖已有的可用 .bak
+    }
+
+    await _atomicWrite(mainPath, encoded);
+
+    // 首次保存配置（或之前尚无 .bak）时同步落一份初始 .bak，确保首日即有双份冗余
+    try {
+      final backupFile = File(backupPath);
+      if (!await backupFile.exists()) {
+        await _atomicWrite(backupPath, encoded);
+      }
+    } catch (_) {
+      // 主配置已写盘；.bak 补充失败不阻断本次加载
+    }
+  }
+
+  /// 读取历史配置源条目（用于启动多级兜底恢复）；文件缺失或损坏时返回空列表。
+  Future<List<ConfigSourceEntry>> readConfigSourceEntries() async {
+    try {
+      final dir = await getStorageDirectory();
+      final file = File(p.join(dir.path, _configSourcesFileName));
+      if (!await file.exists()) return const [];
+      final content = await file.readAsString();
+      if (content.trim().isEmpty) return const [];
+      final decoded = jsonDecode(content);
+      if (decoded is List) {
+        return decoded
+            .map(ConfigSourceEntry.tryFromJson)
+            .whereType<ConfigSourceEntry>()
+            .toList(growable: false);
+      }
+      return ConfigSourceCatalog.fromJson(decoded).entries;
+    } catch (_) {
+      return const [];
+    }
   }
 
   /// 读取配置源凭据（按主机）。
