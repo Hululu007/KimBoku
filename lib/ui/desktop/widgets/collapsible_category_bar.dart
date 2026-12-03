@@ -15,16 +15,12 @@ class CollapsibleCategoryBar extends StatefulWidget {
   final List<VodCategory> categories;
   final VodCategory? selectedCategory;
   final ValueChanged<VodCategory> onSelectCategory;
-  final bool isDoubanViewingSingleCategory;
-  final VoidCallback? onReturnToDoubanHall;
 
   const CollapsibleCategoryBar({
     super.key,
     required this.categories,
     this.selectedCategory,
     required this.onSelectCategory,
-    this.isDoubanViewingSingleCategory = false,
-    this.onReturnToDoubanHall,
   });
 
   @override
@@ -51,7 +47,7 @@ class _CollapsibleCategoryBarState extends State<CollapsibleCategoryBar> {
 
   @override
   Widget build(BuildContext context) {
-    if (widget.categories.isEmpty && !widget.isDoubanViewingSingleCategory) {
+    if (widget.categories.isEmpty) {
       return const SizedBox.shrink();
     }
 
@@ -60,22 +56,15 @@ class _CollapsibleCategoryBarState extends State<CollapsibleCategoryBar> {
       fontWeight: FontWeight.bold,
     );
 
-    final showDoubanReturn =
-        widget.isDoubanViewingSingleCategory && widget.onReturnToDoubanHall != null;
-
     return LayoutBuilder(
       builder: (context, constraints) {
         final availableWidth = constraints.maxWidth;
         if (availableWidth <= 0) return const SizedBox.shrink();
 
         // 收集所有需要排版的胶囊宽度与元信息
-        final itemWidths = <double>[];
-        if (showDoubanReturn) {
-          itemWidths.add(_measurePillWidth('◀ 返回推荐大厅', textStyle));
-        }
-        for (final cat in widget.categories) {
-          itemWidths.add(_measurePillWidth(cat.name, textStyle));
-        }
+        final itemWidths = <double>[
+          for (final cat in widget.categories) _measurePillWidth(cat.name, textStyle),
+        ];
 
         final totalItems = itemWidths.length;
         if (totalItems == 0) return const SizedBox.shrink();
@@ -103,31 +92,13 @@ class _CollapsibleCategoryBarState extends State<CollapsibleCategoryBar> {
 
         // 辅助构建具体胶囊 Widget
         Widget buildItemWidget(int itemIndex) {
-          if (showDoubanReturn) {
-            if (itemIndex == 0) {
-              return FilterPill(
-                key: const ValueKey('category-douban-return'),
-                label: '◀ 返回推荐大厅',
-                isSelected: false,
-                onTap: widget.onReturnToDoubanHall!,
-              );
-            }
-            final cat = widget.categories[itemIndex - 1];
-            return FilterPill(
-              key: ValueKey('category-${cat.id}'),
-              label: cat.name,
-              isSelected: widget.selectedCategory?.id == cat.id,
-              onTap: () => widget.onSelectCategory(cat),
-            );
-          } else {
-            final cat = widget.categories[itemIndex];
-            return FilterPill(
-              key: ValueKey('category-${cat.id}'),
-              label: cat.name,
-              isSelected: widget.selectedCategory?.id == cat.id,
-              onTap: () => widget.onSelectCategory(cat),
-            );
-          }
+          final cat = widget.categories[itemIndex];
+          return FilterPill(
+            key: ValueKey('category-${cat.id}'),
+            label: cat.name,
+            isSelected: widget.selectedCategory?.id == cat.id,
+            onTap: () => widget.onSelectCategory(cat),
+          );
         }
 
         // 如果全部能放下，直接全部渲染，不加折叠按钮

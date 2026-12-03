@@ -84,7 +84,6 @@ import 'core/update/update_preferences_store.dart';
 import 'core/update/update_service.dart';
 import 'ui/desktop/catalog/category_filter_bar.dart';
 import 'ui/desktop/catalog/catalog_folder_browser.dart';
-import 'ui/desktop/catalog/douban_poster_image.dart';
 import 'ui/desktop/catalog/poster_image.dart';
 import 'ui/desktop/catalog/back_to_top_button.dart';
 import 'ui/desktop/catalog/rating_pick_button.dart';
@@ -95,7 +94,6 @@ import 'ui/desktop/catalog/vod_detail_dialog.dart';
 import 'ui/desktop/catalog/vod_grid_view.dart';
 import 'ui/desktop/catalog/vod_grid_skeleton.dart';
 import 'ui/desktop/catalog/vod_list_view.dart';
-import 'ui/desktop/home/netflix_home_view.dart';
 import 'ui/desktop/catalog/search_site_groups.dart';
 import 'ui/desktop/catalog/search_site_bar.dart';
 import 'ui/desktop/dialogs/depot_selection_dialog.dart';
@@ -4803,13 +4801,6 @@ class _DesktopMainViewState extends ConsumerState<DesktopMainView> {
   /// 真正中止在途请求。结果是否采纳仍由 generation + 翻页键判定，令牌只负责释放资源。
   SearchCancelToken? _categoryCancelToken;
 
-  /// 豆瓣全分类数据池（用于仿 Netflix 首页各分类横滑画报流）
-  final Map<String, List<VodItem>> _doubanCategoryItems = {};
-  List<VodItem> _doubanBillboardItems = const [];
-
-  /// 是否在豆瓣虚拟站中处于单一分类网格查看态（点击横滑流中“查看全部”后）
-  bool _doubanViewingSingleCategory = false;
-
   /// 当前豆瓣页面是否正在使用本地离线快照降级展示。
   bool _doubanUsingOfflineCache = false;
   DateTime? _doubanOfflineCacheTime;
@@ -5015,23 +5006,7 @@ class _DesktopMainViewState extends ConsumerState<DesktopMainView> {
     return site != null && isBuiltinSite(site);
   }
 
-  Future<void> _loadDoubanBillboard(int generation, String? identity,
-      {required bool forceRefresh}) async {
-    try {
-      final items = await ref.read(doubanRepositoryProvider).fetchCategory(
-          doubanCinemaMovieCollection,
-          count: 10,
-          forceRefresh: forceRefresh);
-      if (!_acceptContent(generation, identity) || !_isDoubanHome) return;
-      setState(() => _doubanBillboardItems =
-          items.take(10).map((item) => item.toVodItem()).toList());
-    } catch (_) {
-      if (!_acceptContent(generation, identity) || !_isDoubanHome) return;
-      setState(() => _doubanBillboardItems = const []);
-    }
-  }
-
-  /// 豆瓣首页加载（第一页）：分类固定 5 类，内容来自 [DoubanRepository]。
+  /// 豆瓣首页加载（第一页）：固定 24 类榜单直进分类网格页，内容来自 [DoubanRepository]。
   ///
   /// 刻意复用普通站源那套界面状态（`_categories` / `_items` / `_errorMessage`），
   /// 于是骨架、空态、错误重试、分类胶囊都不需要另写一份。
@@ -5061,10 +5036,6 @@ class _DesktopMainViewState extends ConsumerState<DesktopMainView> {
       _doubanHasMore = false;
       _doubanLoadingMore = false;
     });
-    if (!_doubanViewingSingleCategory) {
-      unawaited(_loadDoubanBillboard(generation, identity,
-          forceRefresh: forceRefresh));
-    }
 
     try {
       final page = await repository.fetchPage(target.id,
@@ -5073,7 +5044,6 @@ class _DesktopMainViewState extends ConsumerState<DesktopMainView> {
       if (_doubanCollection != target.id) return;
       setState(() {
         _items = [for (final item in page.items) item.toVodItem()];
-        _doubanCategoryItems[target.id] = _items;
         _doubanNextStart = page.nextStart;
         _doubanHasMore = page.hasMore;
         _isLoading = false;
@@ -5087,25 +5057,6 @@ class _DesktopMainViewState extends ConsumerState<DesktopMainView> {
         );
       }
       _maybeFillDoubanPage();
-
-      // 并发预加载其余豆瓣分类（构建仿 Netflix 首页完整横滑画报轨道）
-      for (final cat in categories) {
-        if (cat.id == target.id) continue;
-        repository
-            .fetchPage(cat.id, start: 0, count: _doubanPageSize)
-            .then((p) {
-          if (!_acceptContent(generation, identity) || !_isDoubanHome) return;
-          setState(() {
-            _doubanCategoryItems[cat.id] = [
-              for (final it in p.items) it.toVodItem()
-            ];
-            if (p.isOfflineCache && !_doubanUsingOfflineCache) {
-              _doubanUsingOfflineCache = true;
-              _doubanOfflineCacheTime ??= p.cachedAt;
-            }
-          });
-        }).catchError((_) {});
-      }
     } on DoubanException catch (error) {
       if (!_acceptContent(generation, identity) || !mounted) return;
       setState(() {
@@ -6912,73 +6863,64 @@ class _DesktopMainViewState extends ConsumerState<DesktopMainView> {
                               const SizedBox(height: 10),
                             ],
                           ] else if (_categories.isNotEmpty) ...[
-                            if (!_isDoubanHome ||
-                                _isSearching ||
-                                _doubanViewingSingleCategory) ...[
-                              Padding(
-                                key: const ValueKey('category-filter-section'),
-                                padding: const EdgeInsets.symmetric(
-                                    horizontal: AppSpacing.lg,
-                                    vertical: AppSpacing.md),
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Row(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        Expanded(
-                                          child: CollapsibleCategoryBar(
-                                            key: const ValueKey('category-bar'),
-                                            categories: _categories,
-                                            selectedCategory: _selectedCategory,
-                                            isDoubanViewingSingleCategory:
-                                                _isDoubanHome &&
-                                                    _doubanViewingSingleCategory,
-                                            onReturnToDoubanHall: () {
-                                              setState(() {
-                                                _doubanViewingSingleCategory =
-                                                    false;
-                                              });
-                                            },
-                                            onSelectCategory: (cat) {
-                                              _searchController.clear();
-                                              loadSiteData(
-                                                  category: cat,
-                                                  preserveCategories: true);
-                                            },
-                                          ),
+                            Padding(
+                              key: const ValueKey('category-filter-section'),
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: AppSpacing.lg,
+                                  vertical: AppSpacing.md),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Row(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Expanded(
+                                        child: CollapsibleCategoryBar(
+                                          key: const ValueKey('category-bar'),
+                                          categories: _categories,
+                                          selectedCategory: _selectedCategory,
+                                          onSelectCategory: (cat) {
+                                            _searchController.clear();
+                                            if (_gridScrollController
+                                                .hasClients) {
+                                              _gridScrollController.jumpTo(0);
+                                            }
+                                            loadSiteData(
+                                                category: cat,
+                                                preserveCategories: true);
+                                          },
                                         ),
-                                        // 当前分类声明了筛选时，分类条右侧给折叠开关（待办第 20 条）。
-                                        if (currentFilters.isNotEmpty) ...[
-                                          const SizedBox(width: 8),
-                                          CategoryFilterToggle(
-                                            filters: currentFilters,
-                                            selection: currentFilterSelection,
-                                            expanded: filterBarExpanded,
-                                            onToggle: () => setState(() =>
-                                                _filterBarExpandedOverride =
-                                                    !filterBarExpanded),
-                                          ),
-                                        ],
-                                      ],
-                                    ),
-                                    // 筛选行固定在网格上方、不随网格滚动；无筛选或收起时整块不渲染。
-                                    if (currentFilters.isNotEmpty &&
-                                        filterBarExpanded) ...[
-                                      const SizedBox(height: 6),
-                                      CategoryFilterBar(
-                                        filters: currentFilters,
-                                        selection: currentFilterSelection,
-                                        onChanged: _onFilterChanged,
                                       ),
+                                      // 当前分类声明了筛选时，分类条右侧给折叠开关（待办第 20 条）。
+                                      if (currentFilters.isNotEmpty) ...[
+                                        const SizedBox(width: 8),
+                                        CategoryFilterToggle(
+                                          filters: currentFilters,
+                                          selection: currentFilterSelection,
+                                          expanded: filterBarExpanded,
+                                          onToggle: () => setState(() =>
+                                              _filterBarExpandedOverride =
+                                                  !filterBarExpanded),
+                                        ),
+                                      ],
                                     ],
+                                  ),
+                                  // 筛选行固定在网格上方、不随网格滚动；无筛选或收起时整块不渲染。
+                                  if (currentFilters.isNotEmpty &&
+                                      filterBarExpanded) ...[
+                                    const SizedBox(height: 6),
+                                    CategoryFilterBar(
+                                      filters: currentFilters,
+                                      selection: currentFilterSelection,
+                                      onChanged: _onFilterChanged,
+                                    ),
                                   ],
-                                ),
+                                ],
                               ),
-                              const SizedBox(height: 10),
-                            ],
+                            ),
+                            const SizedBox(height: 10),
                           ],
 
                           if (_isSearching &&
@@ -7003,10 +6945,8 @@ class _DesktopMainViewState extends ConsumerState<DesktopMainView> {
                               ]),
                             ),
 
-                          // 豆瓣单一分类网格提示：明确「点片=搜索」，避免被当成进豆瓣详情（§17）
-                          if (_isDoubanHome &&
-                              !_isSearching &&
-                              _doubanViewingSingleCategory) ...[
+                          // 豆瓣分类网格提示：明确「点片=搜索」，避免被当成进豆瓣详情（§17）
+                          if (_isDoubanHome && !_isSearching) ...[
                             Padding(
                               padding:
                                   const EdgeInsets.only(left: 2, bottom: 8),
@@ -7102,177 +7042,102 @@ class _DesktopMainViewState extends ConsumerState<DesktopMainView> {
                                                   controller:
                                                       _gridScrollController,
                                                 )
-                                              : (_isDoubanHome &&
-                                                      !_isSearching &&
-                                                      !_doubanViewingSingleCategory)
-                                                  ? NetflixHomeView(
-                                                      scrollController:
-                                                          _gridScrollController,
-                                                      onScrollNotification:
+                                              : Stack(
+                                                  children: [
+                                                    // §19 无限滚动：滚动通知从内部 GridView
+                                                    // 冒泡上来，接近底部时续页
+                                                    NotificationListener<
+                                                        ScrollNotification>(
+                                                      onNotification:
                                                           _onGridScroll,
-                                                      categoryItemsMap:
-                                                          _doubanCategoryItems,
-                                                      categories: _categories,
-                                                      billboardItems:
-                                                          _doubanBillboardItems,
-                                                      isLoading: _isLoading,
-                                                      onItemTap: _onItemClicked,
-                                                      onCategoryTap:
-                                                          (category) {
-                                                        setState(() {
-                                                          _doubanViewingSingleCategory =
-                                                              true;
-                                                          _selectedCategory =
-                                                              category;
-                                                          _items =
-                                                              _doubanCategoryItems[
-                                                                      category
-                                                                          .id] ??
-                                                                  [];
-                                                        });
-                                                        loadSiteData(
-                                                            category: category,
-                                                            preserveCategories:
-                                                                true);
-                                                      },
-                                                      stillUrlFor: (item) => ref
-                                                          .read(
-                                                              doubanRepositoryProvider)
-                                                          .stillUrlFor(item.id),
-                                                      // 豆瓣合集条目不带简介：按需问详情接口
-                                                      synopsisFor: (item) => ref
-                                                          .read(
-                                                              doubanRepositoryProvider)
-                                                          .introFor(item.id),
-                                                      imageProviderFor:
-                                                          (item, spec) {
-                                                        // 站源海报可能带 `@Referer=…` 尾巴：
-                                                        // 先拆出真实地址再判豆瓣图床
-                                                        final pic =
-                                                            PosterSource.parse(
-                                                                    item.pic)
-                                                                .url;
-                                                        if (!DoubanRepository
-                                                            .isDoubanPoster(
-                                                                pic)) {
-                                                          return null;
-                                                        }
-                                                        // 巨幅位优先横版剧照（16:9）；
-                                                        // 拉不到时 urlOverride 为空，
-                                                        // 回落竖版原图（现状口径）。
-                                                        final url = spec
-                                                                .urlOverride ??
-                                                            (spec.highRes
-                                                                ? DoubanRepository
-                                                                    .highResPosterUrl(
-                                                                        pic)
-                                                                : pic);
-                                                        return DoubanPosterImage(
-                                                          url,
-                                                          fallbackUrl:
-                                                              spec.highRes
-                                                                  ? pic
-                                                                  : null,
-                                                          targetWidth:
-                                                              spec.targetWidth,
-                                                        );
-                                                      },
-                                                    )
-                                                  : Stack(
-                                                      children: [
-                                                        // §19 无限滚动：滚动通知从内部 GridView
-                                                        // 冒泡上来，接近底部时续页
-                                                        NotificationListener<
-                                                            ScrollNotification>(
-                                                          onNotification:
-                                                              _onGridScroll,
-                                                          child: VodGridView(
-                                                            items: visibleItems,
-                                                            onItemTap:
-                                                                _onItemClicked,
-                                                            controller:
-                                                                _gridScrollController,
-                                                            // 统一海报入口：豆瓣图床自己发请求
-                                                            // （NetworkImage 的 headers.add 会叠两条
-                                                            // UA → 403，§17）；站源 `@头` 尾巴拆开带上
-                                                            imageProviderFor: (item) =>
-                                                                posterImageProvider(
-                                                                    item.pic,
-                                                                    targetWidth:
-                                                                        512),
-                                                          ),
-                                                        ),
-                                                        if (_doubanLoadingMore &&
-                                                            _isDoubanHome &&
-                                                            !_isSearching)
-                                                          Positioned(
-                                                            left: 0,
-                                                            right: 0,
-                                                            bottom: 14,
-                                                            child: Center(
-                                                              child: Container(
-                                                                padding: const EdgeInsets
+                                                      child: VodGridView(
+                                                        items: visibleItems,
+                                                        onItemTap:
+                                                            _onItemClicked,
+                                                        controller:
+                                                            _gridScrollController,
+                                                        // 统一海报入口：豆瓣图床自己发请求
+                                                        // （NetworkImage 的 headers.add 会叠两条
+                                                        // UA → 403，§17）；站源 `@头` 尾巴拆开带上
+                                                        imageProviderFor: (item) =>
+                                                            posterImageProvider(
+                                                                item.pic,
+                                                                targetWidth:
+                                                                    512),
+                                                      ),
+                                                    ),
+                                                    if (_doubanLoadingMore &&
+                                                        _isDoubanHome &&
+                                                        !_isSearching)
+                                                      Positioned(
+                                                        left: 0,
+                                                        right: 0,
+                                                        bottom: 14,
+                                                        child: Center(
+                                                          child: Container(
+                                                            padding:
+                                                                const EdgeInsets
                                                                     .symmetric(
                                                                     horizontal:
                                                                         14,
                                                                     vertical:
                                                                         8),
-                                                                decoration:
-                                                                    BoxDecoration(
-                                                                  color: context
-                                                                      .palette
-                                                                      .raised
-                                                                      .withValues(
-                                                                          alpha:
-                                                                              0.92),
-                                                                  borderRadius:
-                                                                      BorderRadius.circular(
+                                                            decoration:
+                                                                BoxDecoration(
+                                                              color: context
+                                                                  .palette
+                                                                  .raised
+                                                                  .withValues(
+                                                                      alpha:
+                                                                          0.92),
+                                                              borderRadius:
+                                                                  BorderRadius
+                                                                      .circular(
                                                                           AppRadii
                                                                               .pill),
-                                                                  border: Border.all(
-                                                                      color: context
-                                                                          .palette
-                                                                          .border),
+                                                              border: Border.all(
+                                                                  color: context
+                                                                      .palette
+                                                                      .border),
+                                                            ),
+                                                            child: Row(
+                                                              mainAxisSize:
+                                                                  MainAxisSize
+                                                                      .min,
+                                                              children: [
+                                                                SizedBox(
+                                                                  width: 12,
+                                                                  height: 12,
+                                                                  child:
+                                                                      CircularProgressIndicator(
+                                                                    strokeWidth:
+                                                                        2,
+                                                                    color: context
+                                                                        .palette
+                                                                        .accentInk,
+                                                                  ),
                                                                 ),
-                                                                child: Row(
-                                                                  mainAxisSize:
-                                                                      MainAxisSize
-                                                                          .min,
-                                                                  children: [
-                                                                    SizedBox(
-                                                                      width: 12,
-                                                                      height:
-                                                                          12,
-                                                                      child:
-                                                                          CircularProgressIndicator(
-                                                                        strokeWidth:
-                                                                            2,
-                                                                        color: context
-                                                                            .palette
-                                                                            .accentInk,
-                                                                      ),
-                                                                    ),
-                                                                    const SizedBox(
-                                                                        width:
-                                                                            8),
-                                                                    Text(
-                                                                      '正在加载更多…',
-                                                                      style:
-                                                                          TextStyle(
-                                                                        fontSize:
-                                                                            AppType.caption,
-                                                                        color: context
-                                                                            .palette
-                                                                            .textSub,
-                                                                      ),
-                                                                    ),
-                                                                  ],
+                                                                const SizedBox(
+                                                                    width: 8),
+                                                                Text(
+                                                                  '正在加载更多…',
+                                                                  style:
+                                                                      TextStyle(
+                                                                    fontSize:
+                                                                        AppType
+                                                                            .caption,
+                                                                    color: context
+                                                                        .palette
+                                                                        .textSub,
+                                                                  ),
                                                                 ),
-                                                              ),
+                                                              ],
                                                             ),
                                                           ),
-                                                      ],
-                                                    ),
+                                                        ),
+                                                      ),
+                                                  ],
+                                                ),
                             ),
                           ),
                           if (_isDoubanHome &&
