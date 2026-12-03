@@ -32,10 +32,8 @@ ImageProvider? siteIconImageProvider(
     imageHeaders[key.toLowerCase() == 'ua' ? 'User-Agent' : key] = entry.value;
   }
   // 不使用海报的中转回落或豆瓣地址推断；站源图标仅有这一个明确地址。
-  return imageHeaders.isEmpty
-      ? NetworkImage(url)
-      : SitePosterImage(PosterSource(url,
-          headers: Map<String, String>.unmodifiable(imageHeaders)));
+  return SitePosterImage(PosterSource(url,
+      headers: Map<String, String>.unmodifiable(imageHeaders)));
 }
 
 /// 标题栏站源图标沿用原通用图标的尺寸、颜色和位置，图片保持原色。

@@ -389,8 +389,9 @@ class _CinematicVodPageState extends State<_CinematicVodPage> {
         ? (preview == null
               ? noPrimaryArt()
               : _backdropPreview(preview, onError: noPrimaryArt))
-        : Image.network(
-            artwork[index],
+        : Image(
+            image: posterImageProvider(artwork[index]) ??
+                NetworkImage(artwork[index]),
             key: ValueKey(artwork[index]),
             fit: BoxFit.cover,
             excludeFromSemantics: true,

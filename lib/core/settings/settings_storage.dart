@@ -10,6 +10,7 @@ import 'models/appearance_preferences.dart';
 import 'models/history_preferences.dart';
 import 'models/network_preferences.dart';
 import 'models/play_skip_preferences.dart';
+import 'models/poster_cache_preferences.dart';
 import 'models/search_preferences.dart';
 import 'models/self_check_preferences.dart';
 import 'models/startup_preferences.dart';
@@ -59,6 +60,11 @@ abstract class SettingsStorage {
   Future<NetworkPreferences?> readNetworkPreferences();
   Future<void> saveNetworkPreferences(NetworkPreferences preferences);
 
+  /// 读取海报磁盘缓存偏好；文件不存在或内容为空时返回 null（按默认 30 天 / 500 MB 处理），
+  /// 版本 / 结构 / 字段类型非法时抛出 [FormatException]（调用方保留原文件并提示）
+  Future<PosterCachePreferences?> readPosterCachePreferences();
+  Future<void> savePosterCachePreferences(PosterCachePreferences preferences);
+
   /// 缺省实现：写入用户数据目录（便携版 `<exe>/user_data`，安装目录不可写时回退
   /// `%APPDATA%/XiugouTV`，路径解析见 `DataDirectoryManager`）
   factory SettingsStorage.windows({Future<Directory> Function()? directory}) = FileSettingsStorage;
@@ -75,6 +81,8 @@ class FileSettingsStorage implements SettingsStorage, ConfigSourceCatalogStorage
   static const String playSkipPreferencesFileName = 'play_skip_preferences.json';
   static const String appearancePreferencesFileName = 'appearance_preferences.json';
   static const String networkPreferencesFileName = 'network_preferences.json';
+  static const String posterCachePreferencesFileName =
+      'poster_cache_preferences.json';
 
   final Future<Directory> Function() _directory;
   static int _temporarySequence = 0;
@@ -255,6 +263,28 @@ class FileSettingsStorage implements SettingsStorage, ConfigSourceCatalogStorage
   @override
   Future<void> saveNetworkPreferences(NetworkPreferences preferences) async {
     await _atomicWrite(await _file(networkPreferencesFileName), jsonEncode(preferences.toJson()));
+  }
+
+  @override
+  Future<PosterCachePreferences?> readPosterCachePreferences() async {
+    final decoded = await _readJson(posterCachePreferencesFileName);
+    if (decoded == null) return null;
+    if (decoded is! Map) throw const FormatException('海报缓存偏好格式无效');
+    final map = <String, dynamic>{};
+    for (final entry in decoded.entries) {
+      if (entry.key is! String) throw const FormatException('海报缓存偏好格式无效');
+      map[entry.key as String] = entry.value;
+    }
+    return PosterCachePreferences.fromJson(map);
+  }
+
+  @override
+  Future<void> savePosterCachePreferences(
+      PosterCachePreferences preferences) async {
+    await _atomicWrite(
+      await _file(posterCachePreferencesFileName),
+      jsonEncode(preferences.toJson()),
+    );
   }
 
   /// 同目录替换成功前不删除旧文件；失败时尽力清理临时文件。

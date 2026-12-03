@@ -8,6 +8,25 @@ import 'package:flutter/painting.dart';
 
 import '../../../core/api/douban_repository.dart';
 import '../../../core/net/http_client_factory.dart';
+import '../../../core/storage/poster_disk_cache.dart';
+
+typedef PosterBytesFetcher = Future<Uint8List> Function(String url);
+
+class _NotLandscapeException implements FormatException {
+  const _NotLandscapeException();
+
+  @override
+  String get message => '豆瓣背景图不是宽屏图片';
+
+  @override
+  int? get offset => null;
+
+  @override
+  dynamic get source => null;
+
+  @override
+  String toString() => 'FormatException: $message';
+}
 
 /// 豆瓣海报解码器（§17）。
 ///
@@ -23,9 +42,19 @@ import '../../../core/net/http_client_factory.dart';
 ///
 /// 所以这里自己发请求、自己 `set`，顺带做两件 `NetworkImage` 做不到的事：
 /// 1. **webp 优先**：豆瓣 CDN 会按后缀转码，同图 `.webp` 比 `.jpg` 小约 18%；
-/// 2. **jpg 回落**：个别老资源没有 webp 变体时自动退回原地址，不会掉成占位图。
+/// 2. **jpg 回落**：个别老资源没有 webp 变体时自动退回原地址，不会掉成占位图；
+/// 3. **两段式磁盘缓存 + 6 并发限流**：已缓存图片 0 排队直出；未命中才经信号量回源，
+///    解码确认合法后再写入磁盘缓存。
 class DoubanPosterImage extends ImageProvider<DoubanPosterImage> {
-  const DoubanPosterImage(this.url, {this.targetWidth, this.fallbackUrl, this.requireLandscape = false});
+  const DoubanPosterImage(
+    this.url, {
+    this.targetWidth,
+    this.fallbackUrl,
+    this.requireLandscape = false,
+    this.diskCache,
+    this.limiter,
+    this.fetcher,
+  });
 
   /// 海报原始地址（接口给的通常是 `.jpg`）
   final String url;
@@ -39,6 +68,15 @@ class DoubanPosterImage extends ImageProvider<DoubanPosterImage> {
 
   /// 详情背景须按解码后的宽高复核，普通海报及演员头像不受限制。
   final bool requireLandscape;
+
+  /// 可注入磁盘缓存（测试时注入临时目录实例，缺省走 [PosterDiskCache.instance]）。
+  final PosterDiskCache? diskCache;
+
+  /// 可注入并发信号量控制器（缺省走 [PosterDownloadLimiter.instance]）。
+  final PosterDownloadLimiter? limiter;
+
+  /// 可注入网络抓取器（便于测试离线或模拟坏包）。
+  final PosterBytesFetcher? fetcher;
 
   static const Duration _timeout = Duration(seconds: 20);
 
@@ -67,13 +105,39 @@ class DoubanPosterImage extends ImageProvider<DoubanPosterImage> {
     StreamController<ImageChunkEvent> chunkEvents,
   ) async {
     try {
+      final cache = diskCache ?? PosterDiskCache.instance;
+      final downloadLimiter = limiter ?? PosterDownloadLimiter.instance;
+      final fetchBytes = fetcher ?? _get;
+      final candidates = fetchCandidates(url: url, fallbackUrl: fallbackUrl);
       Object? lastError;
-      for (final candidate in fetchCandidates(url: url, fallbackUrl: fallbackUrl)) {
+
+      // 第一轮：先遍历所有候选 URL 查磁盘缓存，命中即 0 排队直出；坏图自动剔除。
+      for (final candidate in candidates) {
+        final cachedBytes = await cache.read(candidate);
+        if (cachedBytes == null || cachedBytes.isEmpty) continue;
         try {
-          final bytes = await _get(candidate);
+          final buffer = await ui.ImmutableBuffer.fromUint8List(cachedBytes);
+          return await decode(buffer, getTargetSize: targetSizeFor);
+        } catch (error) {
+          if (error is! _NotLandscapeException) {
+            await cache.remove(candidate);
+          }
+          lastError = error;
+        }
+      }
+
+      // 第二轮：均未命中时走网络下载（豆瓣域名受 6 并发限制），解码合法后再写盘。
+      for (final candidate in candidates) {
+        try {
+          final bytes = await downloadLimiter.run(
+            candidate,
+            () => fetchBytes(candidate),
+          );
           if (bytes.isEmpty) continue;
           final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
-          return await decode(buffer, getTargetSize: targetSizeFor);
+          final codec = await decode(buffer, getTargetSize: targetSizeFor);
+          await cache.write(candidate, bytes);
+          return codec;
         } catch (error) {
           // CDN 即使返回 200 也可能不是可用图片，仍应尝试同图原地址。
           lastError = error;
@@ -91,7 +155,7 @@ class DoubanPosterImage extends ImageProvider<DoubanPosterImage> {
   @visibleForTesting
   ui.TargetImageSize targetSizeFor(int intrinsicWidth, int intrinsicHeight) {
     if (requireLandscape && !isDoubanBackdropSize(intrinsicWidth, intrinsicHeight)) {
-      throw const FormatException('豆瓣背景图不是宽屏图片');
+      throw const _NotLandscapeException();
     }
     final target = targetWidth;
     if (target == null || target <= 0 || intrinsicWidth <= target) {

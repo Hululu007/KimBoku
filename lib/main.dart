@@ -17,6 +17,7 @@ import 'core/settings/settings_repository.dart';
 import 'core/storage/app_data_reset.dart';
 import 'core/storage/data_backup_service.dart';
 import 'core/storage/data_directory_manager.dart';
+import 'core/storage/poster_disk_cache.dart';
 import 'ui/desktop/window/desktop_window_manager.dart';
 import 'ui/theme/app_icon_assets.dart';
 import 'ui/theme/app_palette.dart';
@@ -177,6 +178,21 @@ Future<void> main() async {
     );
 
     unawaited(playerEngine.initialize());
+
+    // 启动 5 秒后在后台低优先级执行一次海报磁盘缓存自动清理，避免阻塞首帧。
+    if (!didResetAtStartup) {
+      unawaited(Future<void>.delayed(const Duration(seconds: 5), () async {
+        try {
+          final prefs = settingsRepository.posterCachePreferences;
+          await PosterDiskCache.instance.prune(
+            retentionDays: prefs.retentionDays,
+            maxSizeMb: prefs.maxSizeMb,
+          );
+        } catch (error) {
+          debugPrint('[xiugou-tv] poster cache auto prune skipped: $error');
+        }
+      }));
+    }
   }, (error, stack) {
     debugPrint('[xiugou-tv] startup error: $error\n$stack');
     ErrorLog.instance.record('未捕获异常', error, stack);

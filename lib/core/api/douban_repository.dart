@@ -1,11 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:dio/dio.dart';
+import 'package:path/path.dart' as p;
 
 import '../bounded_map.dart';
 import '../danmaku/danmaku_matcher.dart' show parseChineseNumber;
 import '../net/http_client_factory.dart';
+import '../storage/data_directory_manager.dart';
 import 'detail_lookup_title.dart';
 import 'models/vod_models.dart';
 
@@ -75,8 +78,9 @@ class DoubanItem {
 /// 豆瓣接口失败（网络 / 结构 / 风控统一收敛到这一种错误，便于界面显示重试）。
 class DoubanException implements Exception {
   final String message;
+  final int? statusCode;
 
-  const DoubanException(this.message);
+  const DoubanException(this.message, {this.statusCode});
 
   @override
   String toString() => message;
@@ -93,10 +97,18 @@ class DoubanPage {
   /// 本页的起始偏移（0 基）
   final int start;
 
+  /// 是否来自本地离线快照降级展示。
+  final bool isOfflineCache;
+
+  /// 本地快照写入时间（仅 [isOfflineCache] 为 true 时通常有值）。
+  final DateTime? cachedAt;
+
   const DoubanPage({
     required this.items,
     required this.total,
     required this.start,
+    this.isOfflineCache = false,
+    this.cachedAt,
   });
 
   /// 已经加载到的位置，直接作为下一次请求的 `start`
@@ -176,6 +188,10 @@ class DoubanRepository {
     return url;
   }
 
+  static const Duration defaultRateLimitCooldown = Duration(minutes: 10);
+  static const Set<int> rateLimitStatusCodes = <int>{403, 418, 429};
+  static int _snapshotTempSequence = 0;
+
   final DoubanHttpGet _httpGet;
   final _DoubanSubjects _subjects;
   late final _hotComments = _DoubanHotComments(_subjects);
@@ -185,6 +201,15 @@ class DoubanRepository {
 
   /// 剧照（横图）缓存时长：比列表长得多——剧照不随榜单变动，30 分钟足够。
   final Duration stillCacheTtl;
+
+  /// 遇到 403 / 418 / 429 时的频控冷却窗口（默认 10 分钟）。
+  final Duration rateLimitCooldown;
+
+  final Future<Directory?> Function() _snapshotDirectory;
+  final DateTime Function() _clock;
+  final int _pid;
+
+  DateTime? _cooldownUntil;
 
   /// 键为 `集合:起始:数量`；无限滚动每页一个键，按 [_maxPages] 淘汰最早的页。
   final Map<String, _CacheEntry> _cache = <String, _CacheEntry>{};
@@ -211,11 +236,43 @@ class DoubanRepository {
     DoubanHttpGet? httpGet,
     this.cacheTtl = const Duration(minutes: 8),
     this.stillCacheTtl = const Duration(minutes: 30),
-  }) : _httpGet = httpGet ?? _dioGet,
-       _subjects = _DoubanSubjects(
-         httpGet == null ? _dioGet : (uri, {cancel}) => httpGet(uri),
-         cacheTtl,
-       );
+    this.rateLimitCooldown = defaultRateLimitCooldown,
+    Future<Directory?> Function()? snapshotDirectory,
+    DateTime Function()? clock,
+    int? currentPid,
+  })  : _httpGet = httpGet ?? _dioGet,
+        _snapshotDirectory = snapshotDirectory ?? defaultSnapshotDirectory,
+        _clock = clock ?? DateTime.now,
+        _pid = currentPid ?? pid,
+        _subjects = _DoubanSubjects(
+          httpGet == null ? _dioGet : (uri, {cancel}) => httpGet(uri),
+          cacheTtl,
+        );
+
+  /// 默认快照目录：`<dataDir>/cache/douban/lists`。
+  /// 未初始化 [DataDirectoryManager] 时返回 null，确保测试无磁盘副作用。
+  static Future<Directory?> defaultSnapshotDirectory() async {
+    if (DataDirectoryManager.status == null) return null;
+    return Directory(
+      p.join(DataDirectoryManager.currentPath, 'cache', 'douban', 'lists'),
+    );
+  }
+
+  /// 分片快照文件名：`<collection>_<start>_<count>.json`。
+  static String snapshotFileName(String collection, int start, int count) {
+    final safeCollection = collection.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
+    return '${safeCollection}_${start}_$count.json';
+  }
+
+  /// 当前是否处于 403 / 418 / 429 频控冷却窗口内。
+  bool get isInCooldown {
+    final until = _cooldownUntil;
+    return until != null && _clock().isBefore(until);
+  }
+
+  DateTime? get cooldownUntil => isInCooldown ? _cooldownUntil : null;
+
+  void clearCooldown() => _cooldownUntil = null;
 
   Future<List<DoubanComment>> hotCommentsFor(VodItem item, {CancelToken? cancel}) =>
       _hotComments.forItem(item, cancel);
@@ -229,6 +286,11 @@ class DoubanRepository {
       _backdrops.forFilm(film, cancel);
 
   /// 一页分类内容：带上 `total` 才能判断「还有没有下一页」（§19 无限滚动）。
+  ///
+  /// - 每次新启动（内存缓存为空）首次拉取必实时请求接口，不做跨重启 TTL 跳过；
+  /// - 同次运行内切换分类复用内存缓存，[forceRefresh] 为 true 时清除冷却并直连刷新；
+  /// - 请求遇断网 / 异常 / 403 / 418 / 429 时优先降级返回本地快照；
+  ///   403 / 418 / 429 额外记录 10 分钟冷却窗口。
   Future<DoubanPage> fetchPage(
     String collection, {
     int start = 0,
@@ -236,13 +298,19 @@ class DoubanRepository {
     bool forceRefresh = false,
   }) {
     final key = '$collection:$start:$count';
-    final cached = _cache[key];
-    if (!forceRefresh && cached != null && !cached.isExpired) {
-      return Future<DoubanPage>.value(cached.page);
+    if (forceRefresh) {
+      clearCooldown();
+      _cache.remove(key);
+    } else {
+      final cached = _cache[key];
+      if (cached != null && !cached.isExpired(_clock())) {
+        return Future<DoubanPage>.value(cached.page);
+      }
     }
     final pending = _inflight[key];
     if (pending != null) return pending;
-    final future = _fetch(collection, start, count, key);
+    final future = _fetch(collection, start, count, key,
+        forceRefresh: forceRefresh);
     _inflight[key] = future;
     return future.whenComplete(() => _inflight.remove(key));
   }
@@ -261,7 +329,7 @@ class DoubanRepository {
   /// 当前内存里是否已有未过期的该分类内容（界面切回时不闪骨架）。
   bool hasFresh(String collection, {int start = 0, int count = 18}) {
     final cached = _cache['$collection:$start:$count'];
-    return cached != null && !cached.isExpired;
+    return cached != null && !cached.isExpired(_clock());
   }
 
   void clearCache() {
@@ -272,6 +340,30 @@ class DoubanRepository {
     _cache.clear();
     _stills.clear();
     _intros.clear();
+    clearCooldown();
+  }
+
+  /// 清理磁盘上的全部豆瓣离线快照（供设置页「清理缓存」调用）。
+  Future<int> clearDiskSnapshots() async {
+    final dir = await _resolveSnapshotDirectory();
+    if (dir == null || !await dir.exists()) return 0;
+    var deleted = 0;
+    try {
+      await for (final entity in dir.list(followLinks: false)) {
+        try {
+          final type =
+              await FileSystemEntity.type(entity.path, followLinks: false);
+          if (type == FileSystemEntityType.file ||
+              type == FileSystemEntityType.link) {
+            await entity.delete();
+            deleted++;
+          } else if (type == FileSystemEntityType.directory) {
+            await entity.delete(recursive: true);
+          }
+        } catch (_) {}
+      }
+    } catch (_) {}
+    return deleted;
   }
 
   /// 取一部片的**横版剧照**（16:9）；拉不到返回 null，由调用方回落竖版海报。
@@ -401,21 +493,116 @@ class DoubanRepository {
   }
 
   Future<DoubanPage> _fetch(
-      String collection, int start, int count, String key) async {
+    String collection,
+    int start,
+    int count,
+    String key, {
+    required bool forceRefresh,
+  }) async {
+    if (!forceRefresh && isInCooldown) {
+      final snapshot = await _loadSnapshot(collection, start, count);
+      if (snapshot != null) return snapshot;
+      throw const DoubanException('豆瓣接口触发频控冷却中，暂无本地离线快照');
+    }
+
     final uri = Uri.parse('$collectionBase/$collection/items'
         '?start=$start&count=$count');
-    final String body;
     try {
-      body = await _httpGet(uri);
-    } on DoubanException {
-      rethrow;
+      final body = await _httpGet(uri);
+      final page = parsePage(body, start: start);
+      _cache.putBounded(
+          key, _CacheEntry(page, _clock().add(cacheTtl)), _maxPages);
+      await _saveSnapshot(collection, start, count, body);
+      return page;
     } catch (error) {
-      throw DoubanException('豆瓣接口请求失败：$error');
+      final statusCode = _extractStatusCode(error);
+      if (statusCode != null && rateLimitStatusCodes.contains(statusCode)) {
+        _cooldownUntil = _clock().add(rateLimitCooldown);
+      }
+      final snapshot = await _loadSnapshot(collection, start, count);
+      if (snapshot != null) return snapshot;
+      if (error is DoubanException) rethrow;
+      throw DoubanException('豆瓣接口请求失败：$error', statusCode: statusCode);
     }
-    final page = parsePage(body, start: start);
-    _cache.putBounded(
-        key, _CacheEntry(page, DateTime.now().add(cacheTtl)), _maxPages);
-    return page;
+  }
+
+  Future<Directory?> _resolveSnapshotDirectory() async {
+    try {
+      return await _snapshotDirectory();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _saveSnapshot(
+      String collection, int start, int count, String body) async {
+    final dir = await _resolveSnapshotDirectory();
+    if (dir == null) return;
+    File? temp;
+    try {
+      if (!await dir.exists()) {
+        await dir.create(recursive: true);
+      }
+      final targetPath =
+          p.join(dir.path, snapshotFileName(collection, start, count));
+      temp = File('$targetPath.tmp-$_pid-${++_snapshotTempSequence}');
+      await temp.writeAsString(body, flush: true);
+      await temp.rename(targetPath);
+    } catch (_) {
+      // 快照落盘失败不影响在线数据返回
+    } finally {
+      if (temp != null) {
+        try {
+          if (await temp.exists()) await temp.delete();
+        } catch (_) {}
+      }
+    }
+  }
+
+  Future<DoubanPage?> _loadSnapshot(
+      String collection, int start, int count) async {
+    final dir = await _resolveSnapshotDirectory();
+    if (dir == null) return null;
+    final file =
+        File(p.join(dir.path, snapshotFileName(collection, start, count)));
+    try {
+      final stat = await file.stat();
+      if (stat.type != FileSystemEntityType.file || stat.size <= 0) {
+        return null;
+      }
+      final body = await file.readAsString();
+      if (body.trim().isEmpty) return null;
+      final parsed = parsePage(body, start: start);
+      return DoubanPage(
+        items: parsed.items,
+        total: parsed.total,
+        start: parsed.start,
+        isOfflineCache: true,
+        cachedAt: stat.modified,
+      );
+    } catch (_) {
+      // 快照损坏时自动剔除，交由上层展示错误重试
+      try {
+        if (await file.exists()) await file.delete();
+      } catch (_) {}
+      return null;
+    }
+  }
+
+  static int? _extractStatusCode(Object error) {
+    if (error is DoubanException) {
+      if (error.statusCode != null) return error.statusCode;
+      final match = RegExp(r'\b(403|418|429)\b').firstMatch(error.message);
+      return match != null ? int.tryParse(match.group(1)!) : null;
+    }
+    if (error is DioException) {
+      return error.response?.statusCode;
+    }
+    if (error is HttpException) {
+      final match = RegExp(r'\b([45]\d{2})\b').firstMatch(error.message);
+      return match != null ? int.tryParse(match.group(1)!) : null;
+    }
+    return null;
   }
 
   /// 解析 rexxar 响应；缺片名或封面的条目跳过（渲染不了，留着只会占位）。
@@ -562,5 +749,5 @@ class _CacheEntry {
 
   const _CacheEntry(this.page, this.expiresAt);
 
-  bool get isExpired => DateTime.now().isAfter(expiresAt);
+  bool isExpired(DateTime now) => now.isAfter(expiresAt);
 }

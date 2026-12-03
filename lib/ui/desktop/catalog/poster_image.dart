@@ -9,6 +9,7 @@ import 'package:flutter/painting.dart';
 
 import '../../../core/api/douban_repository.dart';
 import '../../../core/net/http_client_factory.dart';
+import '../../../core/storage/poster_disk_cache.dart';
 import 'douban_poster_image.dart';
 
 /// 站源海报地址的解析结果。
@@ -109,9 +110,10 @@ class PosterSource {
 /// 海报解码器的统一入口：所有站源海报都应走这里，不要再直接 `NetworkImage(pic)`。
 ///
 /// - 空地址返回 null（调用方保留各自的占位逻辑）；
-/// - 豆瓣图床走 [DoubanPosterImage]（自带 UA + Referer，webp 优先）；
-/// - 带 `@头` 尾巴或有中转回落的走 [SitePosterImage]；
-/// - 普通地址仍是 `NetworkImage`，行为与改动前一致。
+/// - 豆瓣图床走 [DoubanPosterImage]（自带 UA + Referer，webp 优先 + 6 并发 + 磁盘缓存）；
+/// - 其余 HTTP/HTTPS 站源海报（含普通地址与带 `@头` 尾巴 / 中转回落）统一走 [SitePosterImage]，
+///   全部纳入磁盘持久化缓存且不限制并发数；
+/// - 其余非 HTTP 地址回退 `NetworkImage`。
 ImageProvider? posterImageProvider(String pic, {int? targetWidth}) {
   if (pic.trim().isEmpty) return null;
   final source = PosterSource.parse(pic);
@@ -125,7 +127,9 @@ ImageProvider? posterImageProvider(String pic, {int? targetWidth}) {
   if (DoubanRepository.isDoubanPoster(source.url)) {
     return DoubanPosterImage(source.url, targetWidth: targetWidth);
   }
-  if (source.needsCustomFetch) {
+  final uri = Uri.tryParse(source.url);
+  if (source.needsCustomFetch ||
+      (uri != null && (uri.isScheme('http') || uri.isScheme('https')))) {
     return SitePosterImage(source, targetWidth: targetWidth);
   }
   final network = NetworkImage(source.url);
@@ -136,6 +140,12 @@ ImageProvider? posterImageProvider(String pic, {int? targetWidth}) {
 
 final _inlinePosters = <String, Uint8List>{};
 int _inlinePosterSize = 0;
+
+/// 清理内联 base64 海报内存缓存。
+void clearInlinePosterCache() {
+  _inlinePosters.clear();
+  _inlinePosterSize = 0;
+}
 
 Uint8List? _inlinePosterBytes(String uri) {
   if (uri.length > 8 * 1024 * 1024) return null;
@@ -169,15 +179,27 @@ Uint8List? _inlinePosterBytes(String uri) {
   }
 }
 
-/// 带自定义请求头 / 回落地址的站源海报。
+typedef SitePosterBytesFetcher = Future<Uint8List> Function(
+    String url, Map<String, String> headers);
+
+/// 站源海报解码器（统一纳入 [PosterDiskCache]，非豆瓣站源全并发下载）。
 ///
 /// 和 [DoubanPosterImage] 同理自己发请求：`NetworkImage(headers:)` 用 `headers.add`，
 /// 会和 `dart:io` 默认 UA 叠成两条，校验 UA 的图床仍会拒图。
 class SitePosterImage extends ImageProvider<SitePosterImage> {
-  const SitePosterImage(this.source, {this.targetWidth});
+  const SitePosterImage(
+    this.source, {
+    this.targetWidth,
+    this.diskCache,
+    this.limiter,
+    this.fetcher,
+  });
 
   final PosterSource source;
   final int? targetWidth;
+  final PosterDiskCache? diskCache;
+  final PosterDownloadLimiter? limiter;
+  final SitePosterBytesFetcher? fetcher;
 
   static const Duration _timeout = Duration(seconds: 20);
   static final HttpClient _client = HttpClientFactory.createHttpClient(
@@ -192,7 +214,7 @@ class SitePosterImage extends ImageProvider<SitePosterImage> {
       SitePosterImage key, ImageDecoderCallback decode) {
     final chunkEvents = StreamController<ImageChunkEvent>();
     return MultiFrameImageStreamCompleter(
-      codec: _load(decode, chunkEvents),
+      codec: _load(key, decode, chunkEvents),
       scale: 1.0,
       chunkEvents: chunkEvents.stream,
     );
@@ -211,20 +233,45 @@ class SitePosterImage extends ImageProvider<SitePosterImage> {
           ),
       ];
 
-  Future<ui.Codec> _load(ImageDecoderCallback decode,
+  Future<ui.Codec> _load(SitePosterImage key, ImageDecoderCallback decode,
       StreamController<ImageChunkEvent> chunkEvents) async {
     try {
+      final cache = diskCache ?? PosterDiskCache.instance;
+      final downloadLimiter = limiter ?? PosterDownloadLimiter.instance;
+      final fetchBytes = fetcher ?? _get;
+      final candidates = attempts;
       Object? lastError;
-      for (final attempt in attempts) {
+
+      // 第一轮：先遍历所有候选地址查磁盘缓存，命中即 0 排队直出；坏图自动剔除。
+      for (final attempt in candidates) {
+        final cachedBytes = await cache.read(attempt.key);
+        if (cachedBytes == null || cachedBytes.isEmpty) continue;
         try {
-          final bytes = await _get(attempt.key, attempt.value);
+          final buffer = await ui.ImmutableBuffer.fromUint8List(cachedBytes);
+          return await decode(buffer, getTargetSize: _targetSize);
+        } catch (error) {
+          await cache.remove(attempt.key);
+          lastError = error;
+        }
+      }
+
+      // 第二轮：未命中时走网络下载（非豆瓣地址不限并发），解码合法后再写盘。
+      for (final attempt in candidates) {
+        try {
+          final bytes = await downloadLimiter.run(
+            attempt.key,
+            () => fetchBytes(attempt.key, attempt.value),
+          );
           if (bytes.isEmpty) continue;
           final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
-          return await decode(buffer, getTargetSize: _targetSize);
+          final codec = await decode(buffer, getTargetSize: _targetSize);
+          await cache.write(attempt.key, bytes);
+          return codec;
         } catch (error) {
           lastError = error;
         }
       }
+      scheduleMicrotask(() => PaintingBinding.instance.imageCache.evict(key));
       throw StateError('站源海报加载失败：${source.url}（$lastError）');
     } finally {
       unawaited(chunkEvents.close());
@@ -246,11 +293,11 @@ class SitePosterImage extends ImageProvider<SitePosterImage> {
     headers.forEach(request.headers.set);
     final response = await request.close().timeout(_timeout);
     if (response.statusCode != HttpStatus.ok) {
-      await response.drain<void>();
+      await response.timeout(_timeout).drain<void>();
       throw HttpException('HTTP ${response.statusCode}', uri: Uri.parse(url));
     }
     final builder = BytesBuilder(copy: false);
-    await for (final chunk in response) {
+    await for (final chunk in response.timeout(_timeout)) {
       builder.add(chunk);
     }
     return builder.takeBytes();

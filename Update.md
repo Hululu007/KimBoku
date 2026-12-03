@@ -6,6 +6,33 @@
 
 ---
 
+## [1.4.16] - 2026-12-04
+
+### 全站海报磁盘持久化缓存、豆瓣精细并发与离线快照降级
+
+- **背景**：
+  此前所有豆瓣与第三方站源海报仅存于本次运行内存，重启即需重新全量拉取，既造成冷启动加载慢，又容易在快速浏览或并发请求时触发豆瓣图床风控；同时豆瓣片单在断网或遭遇 403/418/429 频控时会直接白屏报错。
+- **改动**：
+  1. **统一海报磁盘持久化缓存（`PosterDiskCache`）**：
+     - 将豆瓣海报（`DoubanPosterImage`）与全站普通/自定义请求头海报（`posterImageProvider` / `SitePosterImage`）统一落盘至 `<dataDir>/cache/posters/<sha256>.img`（写临时文件再原子 `rename`）；
+     - 实行「先盘后网」两段式加载：先遍历候选 URL 查磁盘缓存命中即 0 排队直出（命中距上次修改超 12 小时顺便刷新 `lastModified`），损坏缓存自动删除；仅在未命中时回源并在**解码确认合法后**再写入磁盘；
+     - 未初始化 `DataDirectoryManager` 的测试场景安全降级为无磁盘副作用。
+  2. **精细化并发控制（`PosterDownloadLimiter`）**：
+     - 仅对豆瓣图床域名（`*.douban.com`、`*.doubanio.com`）使用异步信号量限制最多 6 并发下载；不给共用 `HttpClient` 设置全局 `maxConnectionsPerHost = 6`，其他第三方站源保持完全放开并发。
+  3. **豆瓣片单启动实时拉取 + 离线快照降级（`DoubanRepository` / `app.dart`）**：
+     - 移除跨重启固定 TTL 限制，每次重启后首次加载各榜单均实时请求最新片单，同次运行会话内切榜复用内存缓存，手动刷新清除冷却并强制直连；
+     - 拉取成功将原始分页 JSON 原子保存至 `cache/douban/lists/<collection>_<start>_<count>.json`；断网、异常或 `403 / 418 / 429`（记录 10 分钟冷却窗口）时无缝降级展示本地快照，并在底部状态栏标注离线缓存、提供刷新重试按钮及轻提示。
+  4. **海报缓存自动 LRU 清理与设置界面（`PosterCachePreferences` / `CacheMaintenance` / `SettingsPage`）**：
+     - 新增 `poster_cache_preferences.json`（保留天数默认 `30` 天、容量上限默认 `500` MB，支持预设与自定义输入）；
+     - 清理按「先删超期图片 → 超限时按 `lastModified` 逐张淘汰至上限 90%」执行，启动 5 秒后后台低优先级执行一次，且在设置中调小上限/天数时立即触发；「清理缓存」一并清空图片内存、豆瓣缓存与本地磁盘目录。
+- **验证**：
+  - 静态检查：`flutter analyze --no-fatal-infos` 0 error / 0 warning；
+  - 自动化测试：新增 `test/poster_disk_cache_test.dart`、`test/douban_repository_snapshot_test.dart`、`test/poster_cache_settings_test.dart`，全量 `flutter test` 134/134 全部通过。
+- **已知边界**：
+  - 跨数据目录迁移（更换数据目录）仍仅迁移用户数据与核心配置，不搬运 `cache/` 缓存目录；「初始化全部数据」会随数据目录一并清空缓存目录。
+
+---
+
 ## [1.4.15] - 2026-11-29
 
 ### 启动自动备份、配置多级兜底恢复与统一备份还原弹窗

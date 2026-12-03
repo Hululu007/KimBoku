@@ -4,6 +4,8 @@ import 'package:path/path.dart' as p;
 
 import '../config/windows_config_storage.dart';
 import 'app_data_files.dart';
+import 'data_directory_manager.dart';
+import 'poster_disk_cache.dart';
 
 /// 用户数据文件的可读状态（只读 stat，不读内容）。
 class AppDataFileStatus {
@@ -36,6 +38,10 @@ class TempFileInfo {
 class CacheInventory {
   final List<AppDataFileStatus> userFiles;
   final List<TempFileInfo> tempFiles;
+  final int posterCacheFileCount;
+  final int posterCacheBytes;
+  final int doubanCacheFileCount;
+  final int doubanCacheBytes;
 
   /// 数据目录不存在 / 不可读时为 false；此时两个列表均为空。
   final bool directoryReadable;
@@ -43,6 +49,10 @@ class CacheInventory {
   const CacheInventory({
     this.userFiles = const [],
     this.tempFiles = const [],
+    this.posterCacheFileCount = 0,
+    this.posterCacheBytes = 0,
+    this.doubanCacheFileCount = 0,
+    this.doubanCacheBytes = 0,
     this.directoryReadable = true,
   });
 
@@ -55,6 +65,10 @@ class CacheInventory {
   int get userFileCount => userFiles.length;
 
   int get tempFileCount => tempFiles.length;
+
+  int get diskCacheFileCount => posterCacheFileCount + doubanCacheFileCount;
+
+  int get diskCacheBytes => posterCacheBytes + doubanCacheBytes;
 }
 
 class TempCleanupResult {
@@ -93,18 +107,22 @@ class CacheMaintenance {
     'live_source_history.json',
   };
 
-  final Future<Directory> Function() _directory;
+  final Future<Directory?> Function() _directory;
   final DateTime Function() _clock;
   final int _currentPid;
 
   CacheMaintenance({
-    Future<Directory> Function()? directory,
+    Future<Directory?> Function()? directory,
     DateTime Function()? clock,
     int? currentPid,
-  })  : _directory =
-            directory ?? WindowsConfigStorage().getStorageDirectory,
+  })  : _directory = directory ?? _defaultDirectory,
         _clock = clock ?? DateTime.now,
         _currentPid = currentPid ?? pid;
+
+  static Future<Directory?> _defaultDirectory() async {
+    if (DataDirectoryManager.status == null) return null;
+    return WindowsConfigStorage().getStorageDirectory();
+  }
 
   /// 只读盘点：用户数据文件大小 + 可清理的孤儿临时文件。
   Future<CacheInventory> inspect() async {
@@ -144,10 +162,102 @@ class CacheMaintenance {
     }
     tempFiles.sort((a, b) => a.name.compareTo(b.name));
 
+    final posterStats = await _posterCacheFor(directory).inspect();
+    final doubanStats =
+        await _inspectRecursive(Directory(p.join(directory.path, 'cache', 'douban')));
+
     return CacheInventory(
       userFiles: userFiles,
       tempFiles: tempFiles,
+      posterCacheFileCount: posterStats.fileCount,
+      posterCacheBytes: posterStats.totalBytes,
+      doubanCacheFileCount: doubanStats.fileCount,
+      doubanCacheBytes: doubanStats.totalBytes,
     );
+  }
+
+  /// 按保留天数与容量上限执行海报磁盘缓存自动清理。
+  Future<PosterCachePruneResult> prunePosterCache({
+    required int retentionDays,
+    required int maxSizeMb,
+  }) async {
+    final directory = await _resolveDirectory();
+    if (directory == null) return const PosterCachePruneResult();
+    return _posterCacheFor(directory).prune(
+      retentionDays: retentionDays,
+      maxSizeMb: maxSizeMb,
+    );
+  }
+
+  /// 清空本地磁盘缓存目录（`cache/posters/` 与 `cache/douban/`）。
+  Future<({int posterDeleted, int doubanDeleted})> clearDiskCaches() async {
+    final directory = await _resolveDirectory();
+    if (directory == null) return (posterDeleted: 0, doubanDeleted: 0);
+    final posterDeleted = await _posterCacheFor(directory).clear();
+    final doubanDeleted = await _clearDirectoryContents(
+      Directory(p.join(directory.path, 'cache', 'douban')),
+    );
+    return (posterDeleted: posterDeleted, doubanDeleted: doubanDeleted);
+  }
+
+  PosterDiskCache _posterCacheFor(Directory root) => PosterDiskCache(
+        directory: () async => Directory(p.join(root.path, 'cache', 'posters')),
+        clock: _clock,
+        currentPid: _currentPid,
+      );
+
+  Future<({int fileCount, int totalBytes})> _inspectRecursive(
+      Directory dir) async {
+    if (!await dir.exists()) return (fileCount: 0, totalBytes: 0);
+    var count = 0;
+    var bytes = 0;
+    final pending = <Directory>[dir];
+    while (pending.isNotEmpty) {
+      final current = pending.removeLast();
+      try {
+        await for (final entity in current.list(followLinks: false)) {
+          final name = p.basename(entity.path);
+          if (name.contains('.tmp-')) continue;
+          try {
+            final type =
+                await FileSystemEntity.type(entity.path, followLinks: false);
+            if (type == FileSystemEntityType.directory) {
+              pending.add(Directory(entity.path));
+            } else if (type == FileSystemEntityType.file) {
+              final stat = await File(entity.path).stat();
+              if (stat.type == FileSystemEntityType.file) {
+                count++;
+                bytes += stat.size;
+              }
+            }
+          } catch (_) {}
+        }
+      } catch (_) {}
+    }
+    return (fileCount: count, totalBytes: bytes);
+  }
+
+  Future<int> _clearDirectoryContents(Directory dir) async {
+    if (!await dir.exists()) return 0;
+    var deleted = 0;
+    try {
+      await for (final entity in dir.list(followLinks: false)) {
+        try {
+          final type =
+              await FileSystemEntity.type(entity.path, followLinks: false);
+          if (type == FileSystemEntityType.directory) {
+            final stats = await _inspectRecursive(Directory(entity.path));
+            await entity.delete(recursive: true);
+            deleted += stats.fileCount;
+          } else if (type == FileSystemEntityType.file ||
+              type == FileSystemEntityType.link) {
+            await entity.delete();
+            deleted++;
+          }
+        } catch (_) {}
+      }
+    } catch (_) {}
+    return deleted;
   }
 
   /// 删除可清理的孤儿临时文件；逐个执行，单个失败不中断。
@@ -191,7 +301,7 @@ class CacheMaintenance {
   Future<Directory?> _resolveDirectory() async {
     try {
       final directory = await _directory();
-      if (!await directory.exists()) return null;
+      if (directory == null || !await directory.exists()) return null;
       return directory;
     } catch (_) {
       return null;

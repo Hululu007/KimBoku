@@ -4011,6 +4011,8 @@ class XiugouTvApp extends ConsumerWidget {
                             cacheMaintenance:
                                 ref.read(cacheMaintenanceProvider),
                             epgRepository: ref.read(epgRepositoryProvider),
+                            doubanRepository:
+                                ref.read(doubanRepositoryProvider),
                             dataBackupService:
                                 ref.read(dataBackupServiceProvider),
                             wallpaperStore: ref.read(wallpaperStoreProvider),
@@ -4808,6 +4810,10 @@ class _DesktopMainViewState extends ConsumerState<DesktopMainView> {
   /// 是否在豆瓣虚拟站中处于单一分类网格查看态（点击横滑流中“查看全部”后）
   bool _doubanViewingSingleCategory = false;
 
+  /// 当前豆瓣页面是否正在使用本地离线快照降级展示。
+  bool _doubanUsingOfflineCache = false;
+  DateTime? _doubanOfflineCacheTime;
+
   /// 冷启动直播入口：在直播弹窗关闭前推迟主视图初始加载
   bool _startupLiveEntryPending = false;
 
@@ -5071,7 +5077,15 @@ class _DesktopMainViewState extends ConsumerState<DesktopMainView> {
         _doubanNextStart = page.nextStart;
         _doubanHasMore = page.hasMore;
         _isLoading = false;
+        _doubanUsingOfflineCache = page.isOfflineCache;
+        _doubanOfflineCacheTime = page.cachedAt;
       });
+      if (page.isOfflineCache) {
+        showAppMessage(
+          '豆瓣网络暂不可用或触发频控，已展示本地离线缓存',
+          type: AppMessageType.warning,
+        );
+      }
       _maybeFillDoubanPage();
 
       // 并发预加载其余豆瓣分类（构建仿 Netflix 首页完整横滑画报轨道）
@@ -5085,6 +5099,10 @@ class _DesktopMainViewState extends ConsumerState<DesktopMainView> {
             _doubanCategoryItems[cat.id] = [
               for (final it in p.items) it.toVodItem()
             ];
+            if (p.isOfflineCache && !_doubanUsingOfflineCache) {
+              _doubanUsingOfflineCache = true;
+              _doubanOfflineCacheTime ??= p.cachedAt;
+            }
           });
         }).catchError((_) {});
       }
@@ -5094,6 +5112,8 @@ class _DesktopMainViewState extends ConsumerState<DesktopMainView> {
         _items = [];
         _errorMessage = '豆瓣数据加载失败：${error.message}';
         _isLoading = false;
+        _doubanUsingOfflineCache = false;
+        _doubanOfflineCacheTime = null;
       });
     } catch (error) {
       if (!_acceptContent(generation, identity) || !mounted) return;
@@ -5101,6 +5121,8 @@ class _DesktopMainViewState extends ConsumerState<DesktopMainView> {
         _items = [];
         _errorMessage = '豆瓣数据加载失败：$error';
         _isLoading = false;
+        _doubanUsingOfflineCache = false;
+        _doubanOfflineCacheTime = null;
       });
     }
   }
@@ -5136,6 +5158,10 @@ class _DesktopMainViewState extends ConsumerState<DesktopMainView> {
         _doubanNextStart = page.nextStart;
         _doubanHasMore = page.hasMore;
         _doubanLoadingMore = false;
+        if (page.isOfflineCache) {
+          _doubanUsingOfflineCache = true;
+          _doubanOfflineCacheTime ??= page.cachedAt;
+        }
       });
       _maybeFillDoubanPage();
     } on DoubanException catch (error) {
@@ -5418,6 +5444,8 @@ class _DesktopMainViewState extends ConsumerState<DesktopMainView> {
           forceRefresh: forceRefresh);
       return;
     }
+    _doubanUsingOfflineCache = false;
+    _doubanOfflineCacheTime = null;
 
     // 格式化输出切换/加载站源的清晰调试信息
     // ignore: avoid_print
@@ -5783,8 +5811,8 @@ class _DesktopMainViewState extends ConsumerState<DesktopMainView> {
           return;
         }
         for (final url in {movie.backdrop, movie.logo}.whereType<String>()) {
-          unawaited(precacheImage(NetworkImage(url), context,
-              onError: (_, _) {}));
+          final provider = posterImageProvider(url) ?? NetworkImage(url);
+          unawaited(precacheImage(provider, context, onError: (_, _) {}));
         }
       }));
     }
@@ -7247,6 +7275,14 @@ class _DesktopMainViewState extends ConsumerState<DesktopMainView> {
                                                     ),
                             ),
                           ),
+                          if (_isDoubanHome &&
+                              !_isSearching &&
+                              _doubanUsingOfflineCache)
+                            _DoubanOfflineFooter(
+                              cachedAt: _doubanOfflineCacheTime,
+                              onRefresh:
+                                  _isLoading ? null : _reloadCurrentView,
+                            ),
                         ],
                       ),
               ),
@@ -7270,6 +7306,72 @@ class _DesktopMainViewState extends ConsumerState<DesktopMainView> {
           ),
         ),
       ],
+    );
+  }
+}
+
+/// 豆瓣离线快照降级提示条（显示于底部状态栏位置，标注离线缓存并提供强制刷新入口）。
+class _DoubanOfflineFooter extends StatelessWidget {
+  const _DoubanOfflineFooter({
+    required this.cachedAt,
+    required this.onRefresh,
+  });
+
+  final DateTime? cachedAt;
+  final VoidCallback? onRefresh;
+
+  String _formatTime(DateTime time) {
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${time.year}-${two(time.month)}-${two(time.day)} '
+        '${two(time.hour)}:${two(time.minute)}';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = context.palette;
+    final stamp = cachedAt != null ? '（快照时间 ${_formatTime(cachedAt!)}）' : '';
+    return Container(
+      key: const ValueKey('douban-offline-footer'),
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(16, 6, 140, 6),
+      decoration: BoxDecoration(
+        color: palette.panel,
+        border: Border(
+          top: BorderSide(color: palette.divider, width: 1),
+        ),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            Icons.cloud_off_rounded,
+            size: 14,
+            color: palette.warning,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              '离线缓存 · 当前显示本地保存的豆瓣片单快照$stamp',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: AppType.caption,
+                color: palette.textSub,
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          TextButton(
+            key: const ValueKey('douban-offline-refresh'),
+            onPressed: onRefresh,
+            style: TextButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+              minimumSize: Size.zero,
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            child: const Text('刷新重试', style: TextStyle(fontSize: AppType.caption)),
+          ),
+        ],
+      ),
     );
   }
 }

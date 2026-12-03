@@ -9,12 +9,13 @@ import 'models/history_preferences.dart';
 import 'models/network_preferences.dart';
 import 'models/play_skip_preferences.dart';
 import 'models/player_shortcut_bindings.dart';
+import 'models/poster_cache_preferences.dart';
 import 'models/search_preferences.dart';
 import 'models/self_check_preferences.dart';
 import 'models/startup_preferences.dart';
 import 'settings_storage.dart';
 
-enum SettingsSaveTarget { player, sources, startup, search, history, selfCheck, playSkip, appearance, network }
+enum SettingsSaveTarget { player, sources, startup, search, history, selfCheck, playSkip, appearance, network, posterCache }
 
 /// 磁盘保存状态，与内存值及播放器参数应用结果相互独立。
 class SettingsSaveState {
@@ -53,6 +54,9 @@ class SettingsRepository {
   NetworkPreferences _networkPreferences = const NetworkPreferences();
   bool _networkReadFailed = false;
   Future<void> _networkSaveChain = Future.value();
+  PosterCachePreferences _posterCachePreferences = const PosterCachePreferences();
+  bool _posterCacheReadFailed = false;
+  Future<void> _posterCacheSaveChain = Future.value();
 
   final _playerSettingsController = StreamController<PlayerSettings>.broadcast();
   final _configSourcesController = StreamController<List<ConfigSourceEntry>>.broadcast();
@@ -63,6 +67,8 @@ class SettingsRepository {
   final _playSkipPreferencesController = StreamController<PlaySkipPreferences>.broadcast();
   final _appearancePreferencesController = StreamController<AppearancePreferences>.broadcast();
   final _networkPreferencesController = StreamController<NetworkPreferences>.broadcast();
+  final _posterCachePreferencesController =
+      StreamController<PosterCachePreferences>.broadcast();
 
   final _saveStateController = StreamController<SettingsSaveState>.broadcast();
   final _failedSaves = <SettingsSaveTarget>{};
@@ -115,6 +121,8 @@ class SettingsRepository {
       if (failed.contains(SettingsSaveTarget.playSkip)) _persistPlaySkipPreferences(),
       if (failed.contains(SettingsSaveTarget.appearance)) _persistAppearancePreferences(),
       if (failed.contains(SettingsSaveTarget.network)) _persistNetworkPreferences(),
+      if (failed.contains(SettingsSaveTarget.posterCache))
+        _persistPosterCachePreferences(),
     ]);
   }
 
@@ -221,6 +229,16 @@ class SettingsRepository {
   Stream<AppearancePreferences> get appearancePreferencesStream async* {
     yield _appearancePreferences;
     yield* _appearancePreferencesController.stream;
+  }
+
+  PosterCachePreferences get posterCachePreferences => _posterCachePreferences;
+
+  /// 海报缓存偏好文件读取失败（结构损坏等）；修复文件前禁止覆盖写入
+  bool get posterCacheReadFailed => _posterCacheReadFailed;
+
+  Stream<PosterCachePreferences> get posterCachePreferencesStream async* {
+    yield _posterCachePreferences;
+    yield* _posterCachePreferencesController.stream;
   }
 
   /// 从磁盘恢复设置。
@@ -331,6 +349,18 @@ class SettingsRepository {
       _networkReadFailed = true;
     }
     _networkPreferencesController.add(_networkPreferences);
+
+    try {
+      _posterCachePreferences =
+          await _storage.readPosterCachePreferences() ??
+              const PosterCachePreferences();
+      _posterCacheReadFailed = false;
+    } catch (_) {
+      // 结构损坏：保留原文件，按默认（30 天 / 500 MB）运行，等待修复后重新读取
+      _posterCachePreferences = const PosterCachePreferences();
+      _posterCacheReadFailed = true;
+    }
+    _posterCachePreferencesController.add(_posterCachePreferences);
   }
 
   List<ConfigSourceEntry> _dedupe(List<ConfigSourceEntry> entries) {
@@ -783,6 +813,47 @@ class SettingsRepository {
     return next;
   }
 
+  // ---------------- 海报磁盘缓存偏好 ----------------
+
+  /// 更新海报缓存偏好（整体快照替换，随后串行落盘）。
+  Future<void> updatePosterCachePreferences(
+      PosterCachePreferences preferences) async {
+    if (_posterCacheReadFailed) {
+      throw StateError('海报缓存偏好读取失败，请先修复文件并重新读取');
+    }
+    if (preferences == _posterCachePreferences) return;
+    _posterCachePreferences = preferences;
+    _posterCachePreferencesController.add(preferences);
+    await _persistPosterCachePreferences();
+  }
+
+  /// 重新读取海报缓存偏好（读取失败修复后的恢复入口）。
+  Future<void> reloadPosterCachePreferences() async {
+    if (_failedSaves.contains(SettingsSaveTarget.posterCache)) {
+      throw StateError('请先重试保存海报缓存偏好，避免丢失本次修改');
+    }
+    try {
+      _posterCachePreferences =
+          await _storage.readPosterCachePreferences() ??
+              const PosterCachePreferences();
+      _posterCacheReadFailed = false;
+    } catch (_) {
+      _posterCacheReadFailed = true;
+    }
+    _posterCachePreferencesController.add(_posterCachePreferences);
+  }
+
+  Future<void> _persistPosterCachePreferences() {
+    final snapshot = _posterCachePreferences;
+    final next = _enqueueSave(
+      SettingsSaveTarget.posterCache,
+      _posterCacheSaveChain,
+      () => _storage.savePosterCachePreferences(snapshot),
+    );
+    _posterCacheSaveChain = next;
+    return next;
+  }
+
   /// 订阅配置仓库的成功加载事件并记入历史；返回的订阅由调用方负责取消
   StreamSubscription<ConfigLoadEvent> bindConfigRepository(ConfigRepository repository) {
     return repository.configLoadedStream.listen((event) {
@@ -802,6 +873,7 @@ class SettingsRepository {
       _playSkipSaveChain.catchError((_) {}),
       _appearanceSaveChain.catchError((_) {}),
       _networkSaveChain.catchError((_) {}),
+      _posterCacheSaveChain.catchError((_) {}),
     ]);
   }
 
@@ -817,10 +889,12 @@ class SettingsRepository {
       _playSkipSaveChain.catchError((_) {}),
       _appearanceSaveChain.catchError((_) {}),
       _networkSaveChain.catchError((_) {}),
+      _posterCacheSaveChain.catchError((_) {}),
     ]);
     await _playSkipPreferencesController.close();
     await _appearancePreferencesController.close();
     await _networkPreferencesController.close();
+    await _posterCachePreferencesController.close();
     await _saveStateController.close();
     await _playerSettingsController.close();
     await _configSourcesController.close();

@@ -19,6 +19,8 @@ import '../player/danmaku_source_dropdown.dart';
 import '../../../core/live/epg_repository.dart';
 import '../../../core/live/live_repository.dart';
 import '../../../core/live/live_source_history.dart';
+import '../../../core/api/douban_repository.dart';
+import '../catalog/poster_image.dart' show clearInlinePosterCache;
 import '../../../core/player/models/player_settings.dart';
 import '../../../core/settings/models/appearance_preferences.dart';
 import '../../../core/settings/models/external_player_settings.dart';
@@ -44,6 +46,7 @@ import '../../../core/player/player_settings_application.dart';
 import '../../../core/settings/models/config_source_entry.dart';
 import '../../../core/settings/models/history_preferences.dart';
 import '../../../core/settings/models/network_preferences.dart';
+import '../../../core/settings/models/poster_cache_preferences.dart';
 import '../../../core/settings/models/search_preferences.dart';
 import '../../../core/settings/models/self_check_preferences.dart';
 import '../../../core/settings/models/startup_preferences.dart';
@@ -101,6 +104,9 @@ class SettingsPage extends StatefulWidget {
   /// 节目单仓库（SET-09 清理 EPG 内存缓存；可注入以便测试）
   final EpgRepository? epgRepository;
 
+  /// 豆瓣仓库（清理缓存时一并清空内存与冷却窗口；可注入以便测试）
+  final DoubanRepository? doubanRepository;
+
   /// 数据备份与恢复（SET-10；可注入以便测试）
   final DataBackupService? dataBackupService;
 
@@ -152,6 +158,7 @@ class SettingsPage extends StatefulWidget {
     this.playerEngine,
     this.cacheMaintenance,
     this.epgRepository,
+    this.doubanRepository,
     this.dataBackupService,
     this.isPlaybackActive,
     this.pickBackupSavePath,
@@ -264,6 +271,7 @@ class _SettingsPageState extends State<SettingsPage> {
                                 settingsRepository: widget.settingsRepository,
                                 cacheMaintenance: widget.cacheMaintenance,
                                 epgRepository: widget.epgRepository,
+                                doubanRepository: widget.doubanRepository,
                                 dataBackupService: widget.dataBackupService,
                                 isPlaybackActive: widget.isPlaybackActive,
                                 pickBackupSavePath: widget.pickBackupSavePath,
@@ -3245,6 +3253,7 @@ class GeneralSettingsPanel extends StatelessWidget {
   final SettingsRepository settingsRepository;
   final CacheMaintenance? cacheMaintenance;
   final EpgRepository? epgRepository;
+  final DoubanRepository? doubanRepository;
   final DataBackupService? dataBackupService;
   final bool Function()? isPlaybackActive;
   final Future<String?> Function(String suggestedName)? pickBackupSavePath;
@@ -3259,6 +3268,7 @@ class GeneralSettingsPanel extends StatelessWidget {
     required this.settingsRepository,
     this.cacheMaintenance,
     this.epgRepository,
+    this.doubanRepository,
     this.dataBackupService,
     this.isPlaybackActive,
     this.pickBackupSavePath,
@@ -3760,7 +3770,9 @@ class GeneralSettingsPanel extends StatelessWidget {
         if (cacheMaintenance != null)
           _StorageCacheCard(
             maintenance: cacheMaintenance!,
+            settingsRepository: settingsRepository,
             epgRepository: epgRepository,
+            doubanRepository: doubanRepository,
           ),
         const SizedBox(height: 16),
         if (dataBackupService != null)
@@ -3920,11 +3932,15 @@ class _SecureDnsCardState extends State<_SecureDnsCard> {
 
 class _StorageCacheCard extends StatefulWidget {
   final CacheMaintenance maintenance;
+  final SettingsRepository settingsRepository;
   final EpgRepository? epgRepository;
+  final DoubanRepository? doubanRepository;
 
   const _StorageCacheCard({
     required this.maintenance,
+    required this.settingsRepository,
     this.epgRepository,
+    this.doubanRepository,
   });
 
   @override
@@ -3934,7 +3950,19 @@ class _StorageCacheCard extends StatefulWidget {
 class _StorageCacheCardState extends State<_StorageCacheCard> {
   late Future<CacheInventory> _future;
   late DataDirectoryStatus _dataStatus;
+  late final Stream<PosterCachePreferences> _posterCacheStream =
+      widget.settingsRepository.posterCachePreferencesStream;
   bool _busy = false;
+  bool _customRetentionPending = false;
+  bool _customSizePending = false;
+  String? _retentionError;
+  String? _sizeError;
+  late final TextEditingController _retentionController = TextEditingController(
+    text: '${widget.settingsRepository.posterCachePreferences.retentionDays}',
+  );
+  late final TextEditingController _sizeController = TextEditingController(
+    text: '${widget.settingsRepository.posterCachePreferences.maxSizeMb}',
+  );
 
   @override
   void initState() {
@@ -3945,6 +3973,13 @@ class _StorageCacheCardState extends State<_StorageCacheCard> {
           activePath: DataDirectoryManager.currentPath,
           defaultPath: DataDirectoryManager.defaultDirectoryPath(),
         );
+  }
+
+  @override
+  void dispose() {
+    _retentionController.dispose();
+    _sizeController.dispose();
+    super.dispose();
   }
 
   void _reload() {
@@ -3961,6 +3996,7 @@ class _StorageCacheCardState extends State<_StorageCacheCard> {
   void _clearImages() {
     PaintingBinding.instance.imageCache.clear();
     PaintingBinding.instance.imageCache.clearLiveImages();
+    clearInlinePosterCache();
     _toast('已清理图片内存缓存', type: AppMessageType.success);
   }
 
@@ -3969,6 +4005,365 @@ class _StorageCacheCardState extends State<_StorageCacheCard> {
     if (repository == null) return;
     repository.clearCache();
     _toast('已清理节目单内存缓存', type: AppMessageType.success);
+  }
+
+  Future<void> _clearAllCaches() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      PaintingBinding.instance.imageCache.clear();
+      PaintingBinding.instance.imageCache.clearLiveImages();
+      clearInlinePosterCache();
+      widget.doubanRepository?.clearCache();
+      await widget.maintenance.clearDiskCaches();
+      if (!mounted) return;
+      _reload();
+      _toast('已清理图片内存、豆瓣缓存与本地磁盘缓存', type: AppMessageType.success);
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  static bool _becameStricter(int previous, int next) =>
+      next > 0 && (previous == 0 || next < previous);
+
+  Future<void> _updatePosterCachePrefs(PosterCachePreferences next) async {
+    final repo = widget.settingsRepository;
+    final previous = repo.posterCachePreferences;
+    if (next == previous) return;
+    try {
+      await repo.updatePosterCachePreferences(next);
+    } catch (_) {
+      return;
+    }
+    if (_becameStricter(previous.retentionDays, next.retentionDays) ||
+        _becameStricter(previous.maxSizeMb, next.maxSizeMb)) {
+      if (mounted) setState(() => _busy = true);
+      try {
+        final result = await widget.maintenance.prunePosterCache(
+          retentionDays: next.retentionDays,
+          maxSizeMb: next.maxSizeMb,
+        );
+        if (!mounted) return;
+        _reload();
+        if (result.totalDeleted > 0) {
+          _toast(
+            '已按新策略自动清理 ${result.totalDeleted} 张旧海报（释放 ${_formatBytes(result.bytesFreed)}）',
+            type: AppMessageType.success,
+          );
+        }
+      } finally {
+        if (mounted) setState(() => _busy = false);
+      }
+    }
+  }
+
+  void _selectRetentionPreset(PosterCachePreferences current, int days) {
+    setState(() {
+      _customRetentionPending = false;
+      _retentionError = null;
+      _retentionController.text = '$days';
+    });
+    unawaited(_updatePosterCachePrefs(current.copyWith(retentionDays: days)));
+  }
+
+  void _applyCustomRetention(PosterCachePreferences current) {
+    final parsed = int.tryParse(_retentionController.text.trim());
+    if (parsed == null || !PosterCachePreferences.isValidRetentionDays(parsed)) {
+      setState(() {
+        _retentionError =
+            '请输入 ${PosterCachePreferences.minRetentionDays}~${PosterCachePreferences.maxRetentionDays} 之间的整数';
+      });
+      return;
+    }
+    setState(() {
+      _customRetentionPending = false;
+      _retentionError = null;
+    });
+    unawaited(_updatePosterCachePrefs(current.copyWith(retentionDays: parsed)));
+  }
+
+  void _selectSizePreset(PosterCachePreferences current, int sizeMb) {
+    setState(() {
+      _customSizePending = false;
+      _sizeError = null;
+      _sizeController.text = '$sizeMb';
+    });
+    unawaited(_updatePosterCachePrefs(current.copyWith(maxSizeMb: sizeMb)));
+  }
+
+  void _applyCustomSize(PosterCachePreferences current) {
+    final parsed = int.tryParse(_sizeController.text.trim());
+    if (parsed == null || !PosterCachePreferences.isValidMaxSizeMb(parsed)) {
+      setState(() {
+        _sizeError =
+            '请输入 0（不限）或 ${PosterCachePreferences.minCustomMaxSizeMb}~${PosterCachePreferences.maxCustomMaxSizeMb} MB';
+      });
+      return;
+    }
+    setState(() {
+      _customSizePending = false;
+      _sizeError = null;
+    });
+    unawaited(_updatePosterCachePrefs(current.copyWith(maxSizeMb: parsed)));
+  }
+
+  static String _formatRetentionLabel(int days) {
+    if (days == 0) return '不限';
+    if (days == PosterCachePreferences.defaultRetentionDays) {
+      return '$days 天（默认）';
+    }
+    return '$days 天';
+  }
+
+  static String _formatMaxSizeLabel(int sizeMb) {
+    if (sizeMb == 0) return '不限';
+    if (sizeMb == PosterCachePreferences.defaultMaxSizeMb) {
+      return '$sizeMb MB（默认）';
+    }
+    if (sizeMb >= 1024 && sizeMb % 1024 == 0) {
+      return '${sizeMb ~/ 1024} GB';
+    }
+    return '$sizeMb MB';
+  }
+
+  Widget _presetChip(
+    BuildContext context, {
+    required Key key,
+    required String label,
+    required bool selected,
+    required VoidCallback? onSelected,
+  }) {
+    return ChoiceChip(
+      key: key,
+      label: Text(label),
+      selected: selected,
+      showCheckmark: false,
+      visualDensity: VisualDensity.compact,
+      selectedColor: context.palette.accentInk.withValues(alpha: 0.22),
+      side: BorderSide(
+        color: selected ? context.palette.accentInk : context.palette.borderStrong,
+      ),
+      labelStyle: TextStyle(
+        fontSize: AppType.caption,
+        color: selected ? context.palette.accentInk : context.palette.textMain,
+        fontWeight: selected ? FontWeight.w600 : FontWeight.normal,
+      ),
+      onSelected: onSelected == null ? null : (_) => onSelected(),
+    );
+  }
+
+  Widget _buildPosterPolicySection(BuildContext context) {
+    return StreamBuilder<PosterCachePreferences>(
+      stream: _posterCacheStream,
+      initialData: widget.settingsRepository.posterCachePreferences,
+      builder: (context, snapshot) {
+        final prefs = snapshot.data ?? widget.settingsRepository.posterCachePreferences;
+        final readFailed = widget.settingsRepository.posterCacheReadFailed;
+        final isPresetRetention =
+            PosterCachePreferences.retentionDayOptions.contains(prefs.retentionDays);
+        final showCustomRetention = _customRetentionPending || !isPresetRetention;
+        final isPresetSize =
+            PosterCachePreferences.maxSizeMbOptions.contains(prefs.maxSizeMb);
+        final showCustomSize = _customSizePending || !isPresetSize;
+
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Divider(height: 26, color: context.palette.divider),
+            _SettingRow(
+              title: '海报保留天数',
+              description: readFailed
+                  ? '海报缓存偏好读取失败，原文件已保留；当前按默认（30 天 / 500 MB）运行。修复文件后可重新读取。'
+                  : '超过保留天数的本地海报图片会在启动后及调小上限时自动清理（0 表示不按天数清理）。',
+              descriptionColor: readFailed ? context.palette.warning : null,
+              trailing: Text(
+                _formatRetentionLabel(prefs.retentionDays),
+                key: const ValueKey('poster-retention-current'),
+                style: TextStyle(
+                  fontSize: AppType.body,
+                  fontWeight: FontWeight.w600,
+                  color: context.palette.accentInk,
+                ),
+              ),
+              footer: readFailed
+                  ? Align(
+                      alignment: Alignment.centerLeft,
+                      child: TextButton(
+                        key: const ValueKey('poster-cache-reload-prefs'),
+                        onPressed: () => unawaited(_saveWithStatus(
+                            widget.settingsRepository.reloadPosterCachePreferences())),
+                        child: const Text('重新读取海报缓存偏好'),
+                      ),
+                    )
+                  : Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            for (final days in PosterCachePreferences.retentionDayOptions)
+                              _presetChip(
+                                context,
+                                key: ValueKey('poster-retention-$days'),
+                                label: days == 0 ? '不限' : '$days天',
+                                selected: !_customRetentionPending &&
+                                    prefs.retentionDays == days,
+                                onSelected: _busy
+                                    ? null
+                                    : () => _selectRetentionPreset(prefs, days),
+                              ),
+                            _presetChip(
+                              context,
+                              key: const ValueKey('poster-retention-custom'),
+                              label: '自定义',
+                              selected: showCustomRetention,
+                              onSelected: _busy
+                                  ? null
+                                  : () => setState(() {
+                                        _customRetentionPending = true;
+                                        _retentionError = null;
+                                        _retentionController.text =
+                                            '${prefs.retentionDays}';
+                                      }),
+                            ),
+                          ],
+                        ),
+                        if (showCustomRetention) ...[
+                          const SizedBox(height: 8),
+                          Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Expanded(
+                                child: TextField(
+                                  key: const ValueKey('poster-retention-custom-input'),
+                                  controller: _retentionController,
+                                  keyboardType: TextInputType.number,
+                                  inputFormatters: [
+                                    FilteringTextInputFormatter.digitsOnly,
+                                  ],
+                                  style: TextStyle(
+                                    fontSize: AppType.label,
+                                    color: context.palette.textMain,
+                                  ),
+                                  decoration: InputDecoration(
+                                    isDense: true,
+                                    hintText: '输入 0~3650（天）',
+                                    errorText: _retentionError,
+                                  ),
+                                  onSubmitted: (_) => _applyCustomRetention(prefs),
+                                ),
+                              ),
+                              const SizedBox(width: 12),
+                              OutlinedButton(
+                                key: const ValueKey('poster-retention-custom-apply'),
+                                style: _outlinedStyle(context),
+                                onPressed:
+                                    _busy ? null : () => _applyCustomRetention(prefs),
+                                child: const Text('应用'),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ],
+                    ),
+            ),
+            Divider(height: 26, color: context.palette.divider),
+            _SettingRow(
+              title: '海报容量上限',
+              description: '超出容量上限时按最近访问时间（LRU）逐张淘汰最老海报，直到回落到上限的 90%（0 表示不限）。',
+              trailing: Text(
+                _formatMaxSizeLabel(prefs.maxSizeMb),
+                key: const ValueKey('poster-size-current'),
+                style: TextStyle(
+                  fontSize: AppType.body,
+                  fontWeight: FontWeight.w600,
+                  color: context.palette.accentInk,
+                ),
+              ),
+              footer: readFailed
+                  ? null
+                  : Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            for (final sizeMb in PosterCachePreferences.maxSizeMbOptions)
+                              _presetChip(
+                                context,
+                                key: ValueKey('poster-size-$sizeMb'),
+                                label: sizeMb == 0
+                                    ? '不限'
+                                    : (sizeMb >= 1024 && sizeMb % 1024 == 0
+                                        ? '${sizeMb ~/ 1024}GB'
+                                        : '${sizeMb}MB'),
+                                selected:
+                                    !_customSizePending && prefs.maxSizeMb == sizeMb,
+                                onSelected: _busy
+                                    ? null
+                                    : () => _selectSizePreset(prefs, sizeMb),
+                              ),
+                            _presetChip(
+                              context,
+                              key: const ValueKey('poster-size-custom'),
+                              label: '自定义',
+                              selected: showCustomSize,
+                              onSelected: _busy
+                                  ? null
+                                  : () => setState(() {
+                                        _customSizePending = true;
+                                        _sizeError = null;
+                                        _sizeController.text = '${prefs.maxSizeMb}';
+                                      }),
+                            ),
+                          ],
+                        ),
+                        if (showCustomSize) ...[
+                          const SizedBox(height: 8),
+                          Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Expanded(
+                                child: TextField(
+                                  key: const ValueKey('poster-size-custom-input'),
+                                  controller: _sizeController,
+                                  keyboardType: TextInputType.number,
+                                  inputFormatters: [
+                                    FilteringTextInputFormatter.digitsOnly,
+                                  ],
+                                  style: TextStyle(
+                                    fontSize: AppType.label,
+                                    color: context.palette.textMain,
+                                  ),
+                                  decoration: InputDecoration(
+                                    isDense: true,
+                                    hintText: '输入 0（不限）或 50~51200（MB）',
+                                    errorText: _sizeError,
+                                  ),
+                                  onSubmitted: (_) => _applyCustomSize(prefs),
+                                ),
+                              ),
+                              const SizedBox(width: 12),
+                              OutlinedButton(
+                                key: const ValueKey('poster-size-custom-apply'),
+                                style: _outlinedStyle(context),
+                                onPressed:
+                                    _busy ? null : () => _applyCustomSize(prefs),
+                                child: const Text('应用'),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ],
+                    ),
+            ),
+          ],
+        );
+      },
+    );
   }
 
   Future<void> _changeDataDirectory() async {
@@ -4285,6 +4680,22 @@ class _StorageCacheCardState extends State<_StorageCacheCard> {
                   Divider(height: 26, color: context.palette.divider),
                   _cacheRow(
                     context,
+                    key: const ValueKey('cache-poster-disk'),
+                    title: '海报磁盘缓存',
+                    subtitle:
+                        '${inventory.posterCacheFileCount} 张图片 · ${_formatBytes(inventory.posterCacheBytes)}'
+                        '${inventory.doubanCacheFileCount > 0 ? '；豆瓣离线快照 ${inventory.doubanCacheFileCount} 份 · ${_formatBytes(inventory.doubanCacheBytes)}' : ''}'
+                        '\n重启秒开与离线兜底；清理将同时清空图片内存、豆瓣缓存与磁盘目录',
+                    action: OutlinedButton(
+                      key: const ValueKey('cache-clear-all'),
+                      style: _outlinedStyle(context),
+                      onPressed: _busy ? null : () => unawaited(_clearAllCaches()),
+                      child: const Text('清理缓存'),
+                    ),
+                  ),
+                  Divider(height: 26, color: context.palette.divider),
+                  _cacheRow(
+                    context,
                     key: const ValueKey('cache-image-memory'),
                     title: '图片内存缓存',
                     subtitle: '海报 / 剧照的本次运行缓存；清理后按需重新加载',
@@ -4319,6 +4730,7 @@ class _StorageCacheCardState extends State<_StorageCacheCard> {
               );
             },
           ),
+          _buildPosterPolicySection(context),
         ],
       ),
     );

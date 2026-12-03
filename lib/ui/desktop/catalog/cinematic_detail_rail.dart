@@ -125,7 +125,8 @@ class _DetailRailState extends State<_DetailRail> {
                   : Image(
                       image: DoubanRepository.isDoubanPoster(entry.image!)
                           ? DoubanPosterImage(entry.image!)
-                          : NetworkImage(entry.image!),
+                          : (posterImageProvider(entry.image!) ??
+                              NetworkImage(entry.image!)),
                       fit: BoxFit.cover,
                       excludeFromSemantics: true,
                       errorBuilder: (_, __, ___) => Stack(

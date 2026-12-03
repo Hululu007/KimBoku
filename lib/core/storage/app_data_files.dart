@@ -66,6 +66,7 @@ const List<AppDataFile> appDataFiles = [
   AppDataFile('network_preferences.json', AppDataCategory.preference),
   AppDataFile('play_skip_preferences.json', AppDataCategory.preference),
   AppDataFile('player_settings.json', AppDataCategory.player),
+  AppDataFile('poster_cache_preferences.json', AppDataCategory.preference),
   AppDataFile('search_preferences.json', AppDataCategory.preference),
   AppDataFile('self_check_preferences.json', AppDataCategory.preference),
   AppDataFile('startup_preferences.json', AppDataCategory.preference),
