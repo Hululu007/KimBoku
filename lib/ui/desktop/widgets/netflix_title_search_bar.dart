@@ -21,6 +21,8 @@ class NetflixTitleSearchBar extends StatefulWidget {
   final FocusNode focusNode;
   final ValueChanged<String> onSearch;
   final VoidCallback onClear;
+  final VoidCallback? onEscapeExit;
+  final bool isSearching;
   final bool isBusy;
   final bool isAggregate;
   final SearchSuggestService? suggestService;
@@ -31,6 +33,8 @@ class NetflixTitleSearchBar extends StatefulWidget {
     required this.focusNode,
     required this.onSearch,
     required this.onClear,
+    this.onEscapeExit,
+    this.isSearching = false,
     this.isBusy = false,
     this.isAggregate = true,
     this.suggestService,
@@ -51,6 +55,7 @@ class _NetflixTitleSearchBarState extends State<NetflixTitleSearchBar> {
   int _highlightIdx = -1;
   bool _loadingSuggest = false;
   bool _isHovered = false;
+  bool _clearHovered = false;
   List<SearchSuggestion> _suggestions = const [];
 
   SearchSuggestService get _service =>
@@ -203,6 +208,11 @@ class _NetflixTitleSearchBarState extends State<NetflixTitleSearchBar> {
     if (key == LogicalKeyboardKey.escape) {
       if (_suggestOverlay != null) {
         _removeSuggestOverlay();
+        return KeyEventResult.handled;
+      }
+      if (widget.isSearching && widget.onEscapeExit != null) {
+        widget.focusNode.unfocus();
+        widget.onEscapeExit!();
         return KeyEventResult.handled;
       }
       return KeyEventResult.ignored;
@@ -475,18 +485,41 @@ class _NetflixTitleSearchBarState extends State<NetflixTitleSearchBar> {
                       ),
                     ],
                     if (hasText)
-                      FocusRing(
-                        onTap: _handleClear,
-                        semanticLabel: '清空搜索',
-                        borderRadius: BorderRadius.circular(AppRadii.pill),
-                        child: GestureDetector(
+                      Tooltip(
+                        message: widget.isSearching ? '清空搜索并返回主页' : '清空搜索',
+                        child: FocusRing(
                           onTap: _handleClear,
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 6),
-                            child: Icon(
-                              Icons.close_rounded,
-                              size: 14,
-                              color: palette.textSub,
+                          semanticLabel: '清空搜索',
+                          borderRadius: BorderRadius.circular(AppRadii.pill),
+                          child: MouseRegion(
+                            cursor: SystemMouseCursors.click,
+                            onEnter: (_) =>
+                                setState(() => _clearHovered = true),
+                            onExit: (_) =>
+                                setState(() => _clearHovered = false),
+                            child: GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onTap: _handleClear,
+                              child: Padding(
+                                padding: const EdgeInsets.only(right: 4),
+                                child: Container(
+                                  width: 22,
+                                  height: 22,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    color: _clearHovered
+                                        ? palette.hover
+                                        : Colors.transparent,
+                                  ),
+                                  child: Icon(
+                                    Icons.close_rounded,
+                                    size: 15,
+                                    color: _clearHovered
+                                        ? palette.accentInk
+                                        : palette.textSub,
+                                  ),
+                                ),
+                              ),
                             ),
                           ),
                         ),

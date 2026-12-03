@@ -16,6 +16,7 @@ class SearchSiteBar extends StatefulWidget {
   final String? selectedKey;
   final ValueChanged<String?> onSelected;
   final Widget? progress;
+  final VoidCallback? onBackToHome;
 
   const SearchSiteBar({
     super.key,
@@ -24,6 +25,7 @@ class SearchSiteBar extends StatefulWidget {
     required this.selectedKey,
     required this.onSelected,
     this.progress,
+    this.onBackToHome,
   });
 
   @override
@@ -55,6 +57,8 @@ class _SearchSiteBarState extends State<SearchSiteBar> {
       math.min(192.0, MediaQuery.sizeOf(context).height * 0.35),
     );
     final label = _expanded ? '收起站点' : '展开站点';
+    final hasBack = widget.onBackToHome != null;
+    final hasSites = widget.groups.isNotEmpty || widget.progress != null;
     return SizedBox(
       key: const ValueKey('search-site-bar'),
       child: AnimatedSize(
@@ -66,33 +70,45 @@ class _SearchSiteBarState extends State<SearchSiteBar> {
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Expanded(
-              child: _expanded
-                  ? _buildExpanded(expandedHeight)
-                  : _buildCollapsed(rowHeight),
-            ),
-            const SizedBox(width: AppSpacing.sm),
-            Semantics(
-              key: const ValueKey('search-site-toggle'),
-              expanded: _expanded,
-              child: FocusOutline(
-                child: SizedBox.square(
-                  dimension: rowHeight,
-                  child: IconButton(
-                    tooltip: label,
-                    onPressed: _toggleExpanded,
-                    color: context.palette.textBody,
-                    style: IconButton.styleFrom(
-                      backgroundColor: context.palette.card,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(AppRadii.sm),
+            if (hasBack) ...[
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 2),
+                child: _SearchBackHomeButton(onTap: widget.onBackToHome!),
+              ),
+              if (hasSites) const SizedBox(width: AppSpacing.sm),
+            ],
+            if (hasSites) ...[
+              Expanded(
+                child: _expanded
+                    ? _buildExpanded(expandedHeight)
+                    : _buildCollapsed(rowHeight),
+              ),
+              const SizedBox(width: AppSpacing.sm),
+              Semantics(
+                key: const ValueKey('search-site-toggle'),
+                expanded: _expanded,
+                child: FocusOutline(
+                  child: SizedBox.square(
+                    dimension: rowHeight,
+                    child: IconButton(
+                      tooltip: label,
+                      onPressed: _toggleExpanded,
+                      color: context.palette.textBody,
+                      style: IconButton.styleFrom(
+                        backgroundColor: context.palette.card,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(AppRadii.sm),
+                        ),
                       ),
+                      icon: Icon(_expanded
+                          ? Icons.expand_less_rounded
+                          : Icons.expand_more_rounded),
                     ),
-                    icon: Icon(_expanded ? Icons.expand_less_rounded : Icons.expand_more_rounded),
                   ),
                 ),
               ),
-            ),
+            ] else
+              const Spacer(),
           ],
         ),
       ),
@@ -271,5 +287,76 @@ class _SearchSiteBarState extends State<SearchSiteBar> {
     } finally {
       painter.dispose();
     }
+  }
+}
+
+/// 搜索结果栏最左侧的「← 返回主页」按钮：让用户无需把鼠标拖到右上角小叉即可一键退回发现页。
+class _SearchBackHomeButton extends StatefulWidget {
+  final VoidCallback onTap;
+
+  const _SearchBackHomeButton({required this.onTap});
+
+  @override
+  State<_SearchBackHomeButton> createState() => _SearchBackHomeButtonState();
+}
+
+class _SearchBackHomeButtonState extends State<_SearchBackHomeButton> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = context.palette;
+    return Tooltip(
+      message: '返回主页 (Esc / 鼠标后退键)',
+      waitDuration: const Duration(milliseconds: 400),
+      child: FocusRing(
+        key: const ValueKey('search-back-home'),
+        onTap: widget.onTap,
+        semanticLabel: '返回主页',
+        borderRadius: const BorderRadius.all(Radius.circular(AppRadii.pill)),
+        child: MouseRegion(
+          onEnter: (_) => setState(() => _hovered = true),
+          onExit: (_) => setState(() => _hovered = false),
+          cursor: SystemMouseCursors.click,
+          child: GestureDetector(
+            onTap: widget.onTap,
+            child: AnimatedContainer(
+              duration: _hovered ? AppMotion.enter : AppMotion.exit,
+              curve: AppMotion.ease,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+              decoration: BoxDecoration(
+                color: _hovered ? palette.accentWash : palette.raised,
+                borderRadius: BorderRadius.circular(AppRadii.pill),
+                border: Border.all(
+                  color: _hovered
+                      ? palette.accentInk.withValues(alpha: 0.75)
+                      : palette.borderStrong,
+                  width: 1.0,
+                ),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    Icons.arrow_back_rounded,
+                    size: 15,
+                    color: _hovered ? palette.accentInk : palette.textTitle,
+                  ),
+                  const SizedBox(width: 5),
+                  Text(
+                    '返回主页',
+                    style: TextStyle(
+                      fontSize: AppType.body,
+                      fontWeight: FontWeight.w600,
+                      color: _hovered ? palette.accentInk : palette.textTitle,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 }

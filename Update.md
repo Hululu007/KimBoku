@@ -27,9 +27,14 @@
   4. **海报缓存自动 LRU 清理与设置界面（`PosterCachePreferences` / `CacheMaintenance` / `SettingsPage`）**：
      - 新增 `poster_cache_preferences.json`（保留天数默认 `30` 天、容量上限默认 `500` MB，支持预设与自定义输入）；
      - 清理按「先删超期图片 → 超限时按 `lastModified` 逐张淘汰至上限 90%」执行，启动 5 秒后后台低优先级执行一次，且在设置中调小上限/天数时立即触发；「清理缓存」一并清空图片内存、豆瓣缓存与本地磁盘目录。
+  5. **搜索态多通道一键返回主页与上下文恢复（`SearchSiteBar` / `DesktopSidebar` / `DesktopTitleBar` / `NetflixTitleSearchBar` / `app.dart`）**：
+     - 在搜索站点栏 `SearchSiteBar` 最左侧置左常驻「`← 返回主页`」按钮（加载中、有结果、空结果或失败均可见且不随站点胶囊横向滚动移出视口）；
+     - 左侧导航栏增加「首页」入口并支持点击侧栏/标题栏品牌 Logo 返回主页；
+     - 支持在搜索态按 `Esc`（联想浮层开启时先收起浮层，再按退回主页）、`Alt + ←` 及鼠标侧键后退键（`XButton1`）一键退回主页，并放大搜索框内 `×` 按钮热区与悬停圆底；
+     - 退出搜索返回同站点时自动恢复搜索前所在的分类（如 `科幻片`）与滚动位置，避免每次退回重回默认首分类。
 - **验证**：
   - 静态检查：`flutter analyze --no-fatal-infos` 0 error / 0 warning；
-  - 自动化测试：新增 `test/poster_disk_cache_test.dart`、`test/douban_repository_snapshot_test.dart`、`test/poster_cache_settings_test.dart`，全量 `flutter test` 135/135 全部通过。
+  - 自动化测试：新增 `test/poster_disk_cache_test.dart`、`test/douban_repository_snapshot_test.dart`、`test/poster_cache_settings_test.dart` 与 `test/search_return_home_test.dart`，全量 `flutter test` 138/138 全部通过。
 - **已知边界**：
   - 跨数据目录迁移（更换数据目录）仍仅迁移用户数据与核心配置，不搬运 `cache/` 缓存目录；「初始化全部数据」会随数据目录一并清空缓存目录。
 

@@ -12,6 +12,7 @@ class DesktopWindowFrame extends StatelessWidget {
   final Map<String, String>? activeSiteHeaders;
   final VoidCallback? onSettingsPressed;
   final VoidCallback? onSiteSelectorPressed;
+  final VoidCallback? onHomePressed;
   final Widget? searchBar;
   final VoidCallback? onRefresh;
   final bool refreshBusy;
@@ -28,6 +29,7 @@ class DesktopWindowFrame extends StatelessWidget {
     this.activeSiteHeaders,
     this.onSettingsPressed,
     this.onSiteSelectorPressed,
+    this.onHomePressed,
     this.searchBar,
     this.onRefresh,
     this.refreshBusy = false,
@@ -47,6 +49,7 @@ class DesktopWindowFrame extends StatelessWidget {
         activeSiteHeaders: activeSiteHeaders,
         onSettingsPressed: onSettingsPressed,
         onSiteSelectorPressed: onSiteSelectorPressed,
+        onHomePressed: onHomePressed,
         searchBar: searchBar,
         onRefresh: onRefresh,
         refreshBusy: refreshBusy,

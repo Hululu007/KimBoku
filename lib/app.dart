@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:file_selector/file_selector.dart';
 import 'package:path/path.dart' as p;
 import 'package:flutter/foundation.dart' show mapEquals;
+import 'package:flutter/gestures.dart' show PointerDeviceKind, kBackMouseButton;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -3968,6 +3969,7 @@ class XiugouTvApp extends ConsumerWidget {
                 return DesktopWindowFrame(
                   windowManager: windowMgr,
                   onDetailBack: showSettings || showPlayer ? null : searchBridge.onDetailBack,
+                  onHomePressed: showSettings || showPlayer ? null : searchBridge.onHome,
                   activeSiteName: activeSiteName,
                   activeSiteIcon: activeSiteIcon,
                   activeSiteHeaders: currentSite?.header,
@@ -4801,6 +4803,13 @@ class _DesktopMainViewState extends ConsumerState<DesktopMainView> {
   /// 真正中止在途请求。结果是否采纳仍由 generation + 翻页键判定，令牌只负责释放资源。
   SearchCancelToken? _categoryCancelToken;
 
+  /// 搜索前浏览上下文：退出搜索回到同一站源时恢复原先分类与滚动位置。
+  String? _preSearchSiteIdentity;
+  VodCategory? _preSearchCategory;
+  double _preSearchScrollOffset = 0;
+  double? _pendingRestoreScrollOffset;
+  final FocusNode _workspaceFocusNode = FocusNode(debugLabel: 'workspace-shortcuts');
+
   /// 当前豆瓣页面是否正在使用本地离线快照降级展示。
   bool _doubanUsingOfflineCache = false;
   DateTime? _doubanOfflineCacheTime;
@@ -4853,13 +4862,80 @@ class _DesktopMainViewState extends ConsumerState<DesktopMainView> {
     _searchPending = false;
   }
 
-  /// 清空搜索词并回到常规首页 / 分类加载（搜索框清除、换源同步与
-  /// 空态行动按钮共用——B2）。
+  /// 清空搜索词并回到主页：同站优先恢复进入搜索前所在的分类与浏览位置。
   void _clearSearchToHome() {
     _cardPreview?.cancel();
     _leaveCatalogDetail();
     _searchController.clear();
-    loadSiteData();
+    final sameSite = _preSearchSiteIdentity != null &&
+        _preSearchSiteIdentity == _currentSiteIdentity();
+    final restoreCategory = sameSite ? _preSearchCategory : null;
+    final restoreOffset = sameSite ? _preSearchScrollOffset : 0.0;
+    _preSearchSiteIdentity = null;
+    _preSearchCategory = null;
+    _preSearchScrollOffset = 0;
+    _pendingRestoreScrollOffset = restoreOffset > 0 ? restoreOffset : null;
+    _workspaceFocusNode.requestFocus();
+    loadSiteData(
+      category: restoreCategory,
+      preserveCategories: restoreCategory != null,
+    );
+  }
+
+  /// 点击左侧栏「首页」或顶部 Logo 时回主页：退出详情、文件夹与搜索态，否则平滑滚顶。
+  void _handleHomeNavigation() {
+    if (_cinematicPage != null) {
+      _leaveCatalogDetail();
+    }
+    if (_folderRoot != null) {
+      _contentGeneration++;
+      setState(() => _folderRoot = null);
+      return;
+    }
+    if (_isSearching) {
+      _clearSearchToHome();
+      return;
+    }
+    if (_gridScrollController.hasClients && _gridScrollController.offset > 0) {
+      unawaited(_gridScrollController.animateTo(
+        0,
+        duration: AppMotion.enter,
+        curve: AppMotion.ease,
+      ));
+    }
+  }
+
+  void _schedulePendingScrollRestore() {
+    final target = _pendingRestoreScrollOffset;
+    if (target == null) return;
+    _pendingRestoreScrollOffset = null;
+    if (target <= 0) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_gridScrollController.hasClients) return;
+      final clamped =
+          target.clamp(0.0, _gridScrollController.position.maxScrollExtent);
+      _gridScrollController.jumpTo(clamped);
+    });
+  }
+
+  void _handleWorkspacePointerDown(PointerDownEvent event) {
+    if (event.kind != PointerDeviceKind.mouse ||
+        (event.buttons & kBackMouseButton) == 0) {
+      return;
+    }
+    if (!(ModalRoute.of(context)?.isCurrent ?? true)) return;
+    if (_cinematicPage != null) {
+      _leaveCatalogDetail();
+      return;
+    }
+    if (_folderRoot != null) {
+      _contentGeneration++;
+      setState(() => _folderRoot = null);
+      return;
+    }
+    if (_isSearching) {
+      _clearSearchToHome();
+    }
   }
 
   void _leaveCatalogDetail() => _detailHistory?.remove();
@@ -4969,6 +5045,7 @@ class _DesktopMainViewState extends ConsumerState<DesktopMainView> {
         isAggregate: searchPrefs.aggregate,
         onSearch: _handleSearch,
         onClear: _clearSearchToHome,
+        onHome: _handleHomeNavigation,
         onRefresh: _reloadCurrentView,
         refreshBusy: _isLoading,
         visible: true,
@@ -4995,6 +5072,7 @@ class _DesktopMainViewState extends ConsumerState<DesktopMainView> {
     _searchController.dispose();
     _searchFocusNode.removeListener(_onSearchFocusChanged);
     _searchFocusNode.dispose();
+    _workspaceFocusNode.dispose();
     _categoryScrollController.dispose();
     _gridScrollController.dispose();
     super.dispose();
@@ -5057,6 +5135,7 @@ class _DesktopMainViewState extends ConsumerState<DesktopMainView> {
         );
       }
       _maybeFillDoubanPage();
+      _schedulePendingScrollRestore();
     } on DoubanException catch (error) {
       if (!_acceptContent(generation, identity) || !mounted) return;
       setState(() {
@@ -5513,6 +5592,7 @@ class _DesktopMainViewState extends ConsumerState<DesktopMainView> {
                 category: firstCat,
                 items: itemsToShow);
             _maybeFillCategoryPage();
+            _schedulePendingScrollRestore();
           } else {
             // ignore: avoid_print
             print('--> [首页推荐视频数]: ${homeRes.list.length} 部');
@@ -5524,6 +5604,7 @@ class _DesktopMainViewState extends ConsumerState<DesktopMainView> {
             }
             _resetCategoryPagination(
                 page: homeRes, category: firstCat, items: homeRes.list);
+            _schedulePendingScrollRestore();
           }
         } else {
           // 站源未返回分类结构，展示首页推荐数据
@@ -5538,6 +5619,7 @@ class _DesktopMainViewState extends ConsumerState<DesktopMainView> {
               _isLoading = false;
             });
             _resetCategoryPagination(page: homeRes, items: homeRes.list);
+            _schedulePendingScrollRestore();
           }
         }
       } else {
@@ -5573,6 +5655,7 @@ class _DesktopMainViewState extends ConsumerState<DesktopMainView> {
         _resetCategoryPagination(
             page: catRes, category: category, items: catRes.list);
         _maybeFillCategoryPage();
+        _schedulePendingScrollRestore();
       }
     } catch (e) {
       if (!_acceptContent(generation, identity)) return;
@@ -5599,9 +5682,21 @@ class _DesktopMainViewState extends ConsumerState<DesktopMainView> {
     _leaveCatalogDetail();
     final query = keyword.trim();
     if (query.isEmpty) {
-      loadSiteData();
+      if (_isSearching) {
+        _clearSearchToHome();
+      } else {
+        loadSiteData();
+      }
       return;
     }
+
+    if (!_isSearching) {
+      _preSearchSiteIdentity = _currentSiteIdentity();
+      _preSearchCategory = _selectedCategory;
+      _preSearchScrollOffset =
+          _gridScrollController.hasClients ? _gridScrollController.offset : 0;
+    }
+    _pendingRestoreScrollOffset = null;
 
     final settings = ref.read(settingsRepositoryProvider);
     final config = ref.read(configRepositoryProvider);
@@ -5780,7 +5875,7 @@ class _DesktopMainViewState extends ConsumerState<DesktopMainView> {
     if (_isDoubanHome && !_isSearching) {
       final keyword = DoubanRepository.searchKeyword(item.name);
       _searchController.text = keyword;
-      FocusScope.of(context).unfocus();
+      _workspaceFocusNode.requestFocus();
       await _handleSearch(keyword);
       return;
     }
@@ -5822,7 +5917,7 @@ class _DesktopMainViewState extends ConsumerState<DesktopMainView> {
     if (targetSite.api == 'catnode' && item.id.startsWith('msearch:')) {
       final keyword = DoubanRepository.searchKeyword(item.name);
       _searchController.text = keyword;
-      FocusScope.of(context).unfocus();
+      _workspaceFocusNode.requestFocus();
       await _handleSearch(keyword, forceAggregate: true);
       return;
     }
@@ -6682,17 +6777,42 @@ class _DesktopMainViewState extends ConsumerState<DesktopMainView> {
   Widget build(BuildContext context) {
     final catalog = _buildCatalog(context);
     final page = _cinematicPage;
-    return IndexedStack(
-      sizing: StackFit.expand,
-      index: page == null ? 0 : 1,
-      children: [
-        catalog,
-        if (page != null)
-          CallbackShortcuts(
-            bindings: {const SingleActivator(LogicalKeyboardKey.escape): _leaveCatalogDetail},
-            child: Focus(autofocus: true, child: Builder(builder: page)),
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: _handleWorkspacePointerDown,
+      child: CallbackShortcuts(
+        bindings: <ShortcutActivator, VoidCallback>{
+          if (page != null)
+            const SingleActivator(LogicalKeyboardKey.escape):
+                _leaveCatalogDetail
+          else if (_isSearching) ...{
+            const SingleActivator(LogicalKeyboardKey.escape): () {
+              if (ModalRoute.of(context)?.isCurrent ?? true) {
+                _clearSearchToHome();
+              }
+            },
+            const SingleActivator(LogicalKeyboardKey.arrowLeft, alt: true): () {
+              if (_folderRoot == null &&
+                  (ModalRoute.of(context)?.isCurrent ?? true)) {
+                _clearSearchToHome();
+              }
+            },
+          },
+        },
+        child: Focus(
+          focusNode: _workspaceFocusNode,
+          autofocus: true,
+          child: IndexedStack(
+            sizing: StackFit.expand,
+            index: page == null ? 0 : 1,
+            children: [
+              catalog,
+              if (page != null)
+                Focus(autofocus: true, child: Builder(builder: page)),
+            ],
           ),
-      ],
+        ),
+      ),
     );
   }
 
@@ -6791,9 +6911,12 @@ class _DesktopMainViewState extends ConsumerState<DesktopMainView> {
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              // ==================== 左侧导航面板 (历史 / 直播 / 推送 / 收藏 / 设置) ====================
+              // ==================== 左侧导航面板 (首页 / 历史 / 直播 / 推送 / 收藏 / 设置) ====================
               DesktopSidebar(
                 collapsed: appearance.sidebarCollapsed,
+                onHomeTap: _handleHomeNavigation,
+                isHomeActive:
+                    !_isSearching && _folderRoot == null && _cinematicPage == null,
                 onHistoryTap: _showHistoryDialog,
                 onLiveTap: _enterLive,
                 onPushTap: _showPushDialog,
@@ -6840,28 +6963,31 @@ class _DesktopMainViewState extends ConsumerState<DesktopMainView> {
                         children: [
                           // 原全宽大搜索栏已全面迁移至顶部标题栏 (Netflix 风格紧凑栏)，主内容区直接呈现内容
 
-                          // 2. 搜索态：命中站点胶囊（站点名 + 数量）；否则：站源动态分类滚动条
+                          // 2. 搜索态：返回主页按钮 + 命中站点胶囊（站点名 + 数量）；否则：站源动态分类滚动条
                           if (_isSearching) ...[
-                            if (!_isLoading &&
-                                _errorMessage == null &&
-                                (searchSiteGroups.isNotEmpty ||
-                                    _searchPending)) ...[
-                              SearchSiteBar(
+                            Padding(
+                              padding: const EdgeInsets.only(top: AppSpacing.sm),
+                              child: SearchSiteBar(
                                 key: ValueKey(
                                     'search-sites-$_contentGeneration'),
-                                groups: searchSiteGroups,
+                                groups: (!_isLoading && _errorMessage == null)
+                                    ? searchSiteGroups
+                                    : const <SearchSiteGroup>[],
                                 totalCount: _items.length,
                                 selectedKey: activeSearchSiteKey,
                                 onSelected: (key) =>
                                     setState(() => _searchSiteGroupKey = key),
-                                progress: _searchPending
+                                onBackToHome: _clearSearchToHome,
+                                progress: (!_isLoading &&
+                                        _errorMessage == null &&
+                                        _searchPending)
                                     ? _SearchProgressPill(
                                         completed: _searchCompleted,
                                         total: _searchTotal)
                                     : null,
                               ),
-                              const SizedBox(height: 10),
-                            ],
+                            ),
+                            const SizedBox(height: 10),
                           ] else if (_categories.isNotEmpty) ...[
                             Padding(
                               key: const ValueKey('category-filter-section'),

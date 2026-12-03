@@ -14,6 +14,8 @@ import '../widgets/focus_ring.dart';
 /// - 底部内嵌设置中心入口；
 /// - 全量支持键盘/无障碍焦点环（FocusRing）。
 class DesktopSidebar extends StatelessWidget {
+  final VoidCallback? onHomeTap;
+  final bool isHomeActive;
   final VoidCallback onHistoryTap;
   final VoidCallback onLiveTap;
   final VoidCallback onPushTap;
@@ -23,6 +25,8 @@ class DesktopSidebar extends StatelessWidget {
 
   const DesktopSidebar({
     super.key,
+    this.onHomeTap,
+    this.isHomeActive = false,
     required this.onHistoryTap,
     required this.onLiveTap,
     required this.onPushTap,
@@ -30,6 +34,60 @@ class DesktopSidebar extends StatelessWidget {
     required this.onSettingsTap,
     this.collapsed = false,
   });
+
+  Widget _buildBrandHeader(BuildContext context, AppPalette palette) {
+    final content = Padding(
+      padding: const EdgeInsets.only(top: 4, bottom: 12),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            width: 38,
+            height: 38,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(AppRadii.md),
+              boxShadow: [
+                BoxShadow(
+                  color: palette.accentInk.withValues(alpha: 0.15),
+                  blurRadius: 10,
+                  offset: const Offset(0, 2),
+                ),
+              ],
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: Image.asset(
+              appIconAsset,
+              fit: BoxFit.cover,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            appDisplayName,
+            style: TextStyle(
+              fontSize: AppType.caption,
+              fontWeight: FontWeight.bold,
+              color: palette.textTitle,
+              letterSpacing: 0.8,
+            ),
+          ),
+        ],
+      ),
+    );
+    if (onHomeTap == null) return content;
+    return Tooltip(
+      message: '返回主页',
+      waitDuration: const Duration(milliseconds: 500),
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          key: const ValueKey('sidebar-brand-home'),
+          behavior: HitTestBehavior.opaque,
+          onTap: onHomeTap,
+          child: content,
+        ),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -44,44 +102,8 @@ class DesktopSidebar extends StatelessWidget {
       padding: const EdgeInsets.all(10),
       child: Column(
         children: [
-          // 顶部：品牌微标与应用名称
-          Padding(
-            padding: const EdgeInsets.only(top: 4, bottom: 12),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Container(
-                  width: 38,
-                  height: 38,
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(AppRadii.md),
-                    boxShadow: [
-                      BoxShadow(
-                        color: palette.accentInk.withValues(alpha: 0.15),
-                        blurRadius: 10,
-                        offset: const Offset(0, 2),
-                      ),
-                    ],
-                  ),
-                  clipBehavior: Clip.antiAlias,
-                  child: Image.asset(
-                    appIconAsset,
-                    fit: BoxFit.cover,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  appDisplayName,
-                  style: TextStyle(
-                    fontSize: AppType.caption,
-                    fontWeight: FontWeight.bold,
-                    color: palette.textTitle,
-                    letterSpacing: 0.8,
-                  ),
-                ),
-              ],
-            ),
-          ),
+          // 顶部：品牌微标与应用名称（点击返回主页）
+          _buildBrandHeader(context, palette),
 
           // 细微分割线
           Divider(
@@ -94,38 +116,56 @@ class DesktopSidebar extends StatelessWidget {
           const SizedBox(height: 12),
 
           // 核心导航项列表
-          _SidebarNavItem(
-            icon: Icons.history_rounded,
-            label: '历史',
-            tooltip: '播放历史 (断点续播)',
-            onTap: onHistoryTap,
+          Expanded(
+            child: SingleChildScrollView(
+              primary: false,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (onHomeTap != null) ...[
+                    _SidebarNavItem(
+                      key: const ValueKey('sidebar-nav-home'),
+                      icon: Icons.home_rounded,
+                      label: '首页',
+                      tooltip: '返回主页 / 发现列表',
+                      selected: isHomeActive,
+                      onTap: onHomeTap!,
+                    ),
+                    const SizedBox(height: 8),
+                  ],
+                  _SidebarNavItem(
+                    icon: Icons.history_rounded,
+                    label: '历史',
+                    tooltip: '播放历史 (断点续播)',
+                    onTap: onHistoryTap,
+                  ),
+                  const SizedBox(height: 8),
+                  _SidebarNavItem(
+                    icon: Icons.live_tv_rounded,
+                    label: '直播',
+                    tooltip: '电视直播 (频道选台)',
+                    onTap: onLiveTap,
+                  ),
+                  const SizedBox(height: 8),
+                  _SidebarNavItem(
+                    icon: Icons.send_rounded,
+                    label: '推送',
+                    tooltip: '直链推送与 WebDAV',
+                    onTap: onPushTap,
+                  ),
+                  const SizedBox(height: 8),
+                  _SidebarNavItem(
+                    icon: Icons.star_rounded,
+                    label: '收藏',
+                    tooltip: '我的收藏',
+                    onTap: onFavoritesTap,
+                  ),
+                ],
+              ),
+            ),
           ),
+
           const SizedBox(height: 8),
-
-          _SidebarNavItem(
-            icon: Icons.live_tv_rounded,
-            label: '直播',
-            tooltip: '电视直播 (频道选台)',
-            onTap: onLiveTap,
-          ),
-          const SizedBox(height: 8),
-
-          _SidebarNavItem(
-            icon: Icons.send_rounded,
-            label: '推送',
-            tooltip: '直链推送与 WebDAV',
-            onTap: onPushTap,
-          ),
-          const SizedBox(height: 8),
-
-          _SidebarNavItem(
-            icon: Icons.star_rounded,
-            label: '收藏',
-            tooltip: '我的收藏',
-            onTap: onFavoritesTap,
-          ),
-
-          const Spacer(),
 
           // 底部：设置中心紧凑入口
           FocusRing(
@@ -147,12 +187,15 @@ class _SidebarNavItem extends StatefulWidget {
   final IconData icon;
   final String label;
   final String tooltip;
+  final bool selected;
   final VoidCallback onTap;
 
   const _SidebarNavItem({
+    super.key,
     required this.icon,
     required this.label,
     required this.tooltip,
+    this.selected = false,
     required this.onTap,
   });
 
@@ -166,6 +209,7 @@ class _SidebarNavItemState extends State<_SidebarNavItem> {
   @override
   Widget build(BuildContext context) {
     final palette = context.palette;
+    final highlighted = _isHovered || widget.selected;
 
     return FocusRing(
       onTap: widget.onTap,
@@ -187,12 +231,14 @@ class _SidebarNavItemState extends State<_SidebarNavItem> {
               width: double.infinity,
               height: 58,
               decoration: BoxDecoration(
-                color: _isHovered ? palette.accentWash : Colors.transparent,
+                color: highlighted ? palette.accentWash : Colors.transparent,
                 borderRadius: BorderRadius.circular(AppRadii.md),
                 border: Border.all(
                   color: _isHovered
                       ? palette.accentInk.withValues(alpha: 0.35)
-                      : Colors.transparent,
+                      : widget.selected
+                          ? palette.accentInk.withValues(alpha: 0.25)
+                          : Colors.transparent,
                   width: 1.0,
                 ),
                 boxShadow: _isHovered
@@ -211,7 +257,7 @@ class _SidebarNavItemState extends State<_SidebarNavItem> {
                   Icon(
                     widget.icon,
                     size: 22,
-                    color: _isHovered ? palette.accentInk : palette.textSub,
+                    color: highlighted ? palette.accentInk : palette.textSub,
                   ),
                   const SizedBox(height: 4),
                   Text(
@@ -222,7 +268,7 @@ class _SidebarNavItemState extends State<_SidebarNavItem> {
                       // 字重变化会让文本宽度跳一下，实机看起来就是「闪」。
                       // 悬停反馈交给颜色 / 背景 / 描边。
                       fontWeight: FontWeight.w500,
-                      color: _isHovered ? palette.textTitle : palette.textBody,
+                      color: highlighted ? palette.textTitle : palette.textBody,
                     ),
                   ),
                 ],

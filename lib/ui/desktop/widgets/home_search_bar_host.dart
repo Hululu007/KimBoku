@@ -16,6 +16,7 @@ class HomeSearchBridge {
   final bool isAggregate;
   final ValueChanged<String>? onSearch;
   final VoidCallback? onClear;
+  final VoidCallback? onHome;
   final VoidCallback? onRefresh;
   final bool refreshBusy;
   final bool visible;
@@ -29,6 +30,7 @@ class HomeSearchBridge {
     this.isAggregate = true,
     this.onSearch,
     this.onClear,
+    this.onHome,
     this.onRefresh,
     this.refreshBusy = false,
     this.visible = false,
@@ -60,6 +62,8 @@ class HomeSearchBarHost extends ConsumerWidget {
       focusNode: bridge.searchFocusNode!,
       onSearch: bridge.onSearch ?? (_) {},
       onClear: bridge.onClear ?? () {},
+      onEscapeExit: bridge.onClear,
+      isSearching: bridge.isSearching,
       isBusy: bridge.searchBusy,
       isAggregate: bridge.isAggregate,
     );

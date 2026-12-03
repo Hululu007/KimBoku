@@ -23,6 +23,7 @@ class DesktopTitleBar extends StatelessWidget {
   final Map<String, String>? activeSiteHeaders;
   final VoidCallback? onSettingsPressed;
   final VoidCallback? onSiteSelectorPressed;
+  final VoidCallback? onHomePressed;
   final Widget? searchBar;
   final VoidCallback? onRefresh;
   final bool refreshBusy;
@@ -37,12 +38,34 @@ class DesktopTitleBar extends StatelessWidget {
     this.activeSiteHeaders,
     this.onSettingsPressed,
     this.onSiteSelectorPressed,
+    this.onHomePressed,
     this.searchBar,
     this.onRefresh,
     this.refreshBusy = false,
     this.sidebarCollapsed = false,
     this.onSidebarToggle,
   });
+
+  Widget _buildLogo() {
+    final logo = Image.asset(
+      appIconAsset,
+      width: 26,
+      height: 26,
+      filterQuality: FilterQuality.high,
+    );
+    if (onHomePressed == null) return logo;
+    return Tooltip(
+      message: '返回主页',
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          key: const ValueKey('titlebar-brand-home'),
+          onTap: onHomePressed,
+          child: logo,
+        ),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -59,13 +82,8 @@ class DesktopTitleBar extends StatelessWidget {
         children: [
           const SizedBox(width: 14),
 
-          // 左侧 1：应用 Logo（单版圆角图标）
-          Image.asset(
-            appIconAsset,
-            width: 26,
-            height: 26,
-            filterQuality: FilterQuality.high,
-          ),
+          // 左侧 1：应用 Logo（单版圆角图标，点击返回主页）
+          _buildLogo(),
           const SizedBox(width: 10),
 
           // 左侧 1.5：侧栏开关（点击或键盘展开/收起）
